@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>HyperShell.Worker</AssemblyName>
+    <RootNamespace>HyperShell.Worker</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\HyperShell.Contracts\HyperShell.Contracts.csproj" /></ItemGroup>
+  <ItemGroup><None Include="..\HyperShell.PowerShellHost\HyperShell.Host.ps1" Link="HyperShell.Host.ps1" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
+</Project>
+

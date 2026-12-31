@@ -1,0 +1,15 @@
+# Build output
+bin/
+obj/
+artifacts/
+TestResults/
+*.user
+*.suo
+.vs/
+# Local publish/test scratch
+publish/
+*.nupkg
+# OS
+Thumbs.db
+Desktop.ini
+

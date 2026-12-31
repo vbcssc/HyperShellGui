@@ -1,0 +1,61 @@
+#!/bin/bash
+# Narrow privileged helper for HyperShellGui USB/IP forwarding (Debian/Linux guest).
+# Runs via a single sudoers rule. It only reports vhci state and attaches a validated
+# USB/IP bus id from the guest default gateway; it cannot run arbitrary commands.
+set -u
+export LC_ALL=C
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+USBIP=/usr/sbin/usbip
+
+fail() { printf 'HSG_ERROR=%s\n' "$1"; exit "${2:-1}"; }
+ensure_vhci() {
+  grep -q '^vhci_hcd ' /proc/modules && return 0
+  if [ -x /usr/sbin/modprobe ]; then /usr/sbin/modprobe vhci-hcd >/dev/null 2>&1 || true
+  elif [ -x /sbin/modprobe ]; then /sbin/modprobe vhci-hcd >/dev/null 2>&1 || true
+  fi
+  grep -q '^vhci_hcd ' /proc/modules
+}
+used_ports() {
+  "$USBIP" port 2>/dev/null | awk '/^Port [0-9][0-9]*: <Port in Use>/{p=$2; sub(/:$/,"",p); print p}' | sort -u | paste -sd, -
+}
+
+action="${1:-status}"
+case "$action" in
+  status)
+    [ -x "$USBIP" ] || fail usbip_missing 3
+    ensure_vhci || fail vhci_module_unavailable 4
+    echo READY=1
+    echo "PORTS=$(used_ports)"
+    exit 0
+    ;;
+  attach)
+    [ "$#" -eq 2 ] || fail invalid_arguments 2
+    busid="$2"
+    [[ "$busid" =~ ^[0-9]{1,3}-[0-9]{1,3}(\.[0-9]{1,2}){0,3}$ ]] || fail invalid_busid 2
+    [ "$(id -u)" -eq 0 ] || fail root_required 4
+    [ -x "$USBIP" ] || fail usbip_missing 3
+    ensure_vhci || fail vhci_module_unavailable 4
+    ip_bin="$(command -v ip || true)"
+    [ -n "$ip_bin" ] || fail ip_tool_missing 3
+    gateway="$("$ip_bin" -4 route show default 2>/dev/null | awk '{print $3; exit}')"
+    [[ "$gateway" =~ ^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$ ]] || fail default_gateway_unavailable 4
+    before="$(used_ports)"
+    output="$("$USBIP" attach -r "$gateway" -b "$busid" 2>&1)"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+      detail="$(printf '%s' "$output" | tr '\r\n' '  ' | cut -c1-400)"
+      printf 'HSG_ERROR=attach_failed\nHSG_DETAIL=%s\n' "$detail"
+      exit "$rc"
+    fi
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      after="$(used_ports)"
+      added="$(printf '%s\n' "$before" "$after" | tr ',' '\n' | sed '/^$/d' | sort | uniq -u | head -n 1)"
+      if [ -n "$added" ]; then echo "ATTACHED_PORT=$added"; exit 0; fi
+      sleep 0.15
+    done
+    fail no_new_port 5
+    ;;
+  *)
+    fail invalid_action 2
+    ;;
+esac
+

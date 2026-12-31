@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>HyperShellGui</AssemblyName>
+    <RootNamespace>HyperShell.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\HyperShellGui.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\HyperShell.Contracts\HyperShell.Contracts.csproj" /></ItemGroup>
+  <ItemGroup><Resource Include="Assets\HyperShellGui.ico" /></ItemGroup>
+  <ItemGroup><Resource Include="..\..\docs\development-plan.md" Link="Resources\development-plan.md" /></ItemGroup>
+</Project>
+
