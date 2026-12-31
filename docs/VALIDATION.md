@@ -544,3 +544,26 @@ VirtualBox 的导出到云、移动到编组、创建桌面快捷方式、排序
 - 用户明确选择 MIT License。仓库根新增标准 SPDX `MIT License` 原文，版权声明为 `Copyright (c) 2026 vbcssc`；README 新增“许可证”说明，既概述允许的使用、修改、分发、再许可和销售权利及保留声明义务，也明确软件按“原样”提供、不附带担保，完整条款链接到根 `LICENSE`。
 - `scripts/publish.ps1` 在生成 ZIP 前将根 `LICENSE` 复制到版本目录，并把 `LICENSE` 纳入必需文件列表；以后若漏打许可证，发布校验会失败。自包含便携包因此同时包含程序、文档与许可证文本。
 - 这是许可与归档元数据变更，不改变应用逻辑。此前 1.6.5 脱敏后 Release 回归的 113 项通过结果继续适用；本轮重新运行发布脚本复核归档仍为单一版本顶层目录、图标和必需文件校验通过，并确认 `.zip` 内的 `LICENSE` 与仓库原文 SHA-256 一致。
+
+
+## 28. 1.6.6：关闭主窗口最小化到系统托盘
+
+### 28.1 行为与实现
+
+- 用户要求允许点击关闭按钮最小化到托盘。普通启动下，点击主窗口 X 或按 Alt+F4 触发 WPF `Closing` 时取消真正关闭，停止界面轮询定时器，调用 `Hide()` 从任务栏隐藏，并保持主视图模型、管理员 Worker、常驻宿主和所有虚拟机运行。后台正在执行的已提交操作不会被取消。
+- 新增 `Services/TrayIconHost.cs`：使用 .NET Windows Desktop 自带的 WinForms `NotifyIcon` 托管系统托盘图标，图标从已嵌入的 `Assets/HyperShellGui.ico` 按当前小图标尺寸载入。右键菜单只有“显示主窗口”和“退出 HyperShellGui”；左键单击图标触发恢复事件。托盘宿主只在首次关闭到托盘时创建，`IDisposable` 负责移除图标并释放菜单/图标。
+- 恢复时 `Show()`、必要时从 Minimized 恢复为 Normal、激活并调用 `SetForegroundWindow`，随后重新启动轮询定时器。首次隐藏调用一次 `ShowBalloonTip` 告知仍在运行及如何退出；Windows 通知设置可能抑制气泡，但托盘图标和菜单独立存在。活动面板记录“主窗口已最小化到托盘”。
+- 只有托盘菜单“退出 HyperShellGui”（以及系统注销/关机触发的 `SessionEnding`）设置真实退出标志并关闭窗口；`Closed` 释放托盘图标和后台后端。若 `MainViewModel.IsBusy`，托盘退出先恢复主窗口并沿用原来的警告确认，选“否”保持驻留，选“是”才退出。诊断截图启动（`--screenshot`、`--menu-shot`、`--settings-shot`、`--move-shot` 等）不启用托盘拦截，保证自动退出的开发烟测仍正常结束。
+- `HyperShell.App.csproj` 启用 `UseWindowsForms` 并移除其隐式全局 `System.Windows.Forms` / `System.Drawing` using，避免与 WPF 的 `Application`、`Button`、`Brush` 等类型冲突；共享运行时图标和托管在 Windows Desktop 内，不需要新增第三方 NuGet。发布脚本要求 bundle 包含 `System.Windows.Forms.dll` 与 `System.Drawing.Common.dll`，并继续校验图标、许可证、宿主 BOM 和归档根目录。
+
+### 28.2 实际验证与边界
+
+- Debug 与 Release 构建均 0 警告 0 错误。真实 WPF 进程内诊断开关 `--tray-self-test <结果文件>` 使用正常深色/浅色窗口和 DemoBackend，但启用与普通启动相同的关闭到托盘路径：先调用 WPF `Close()`（与标题栏关闭进入同一 `Closing` 生命周期），再由实际托盘右键菜单项 `PerformClick()` 恢复和退出。结果文件记录：
+  ```text
+  STARTED visible=True state=Normal
+  AFTER_CLOSE visible=False hidden=True trayCreated=True exitRequested=False
+  AFTER_SHOW_MENU visible=True state=Normal timer=True exitRequested=False
+  ```
+  进程在菜单退出后正常结束，退出码 0；Debug 与最终自包含 Release 发布版各实测一次，均得到相同结果。说明关闭被拦截为隐藏而非退出、托盘宿主确已创建、恢复后窗口可见且轮询恢复、菜单退出会释放进程。
+- `scripts/test.ps1 -Configuration Release`：**113 项测试通过**，0 失败；PowerShell 5.1 AST/BOM、124 个 Hyper-V cmdlet 调用点/300 个命名参数及模拟写规则通过。自包含 `--demo --screenshot` 诊断仍退出 0，概览图状态栏更新为 v1.6.6；更新 `docs/images/demo-overview.png`。
+- 验证边界：上述为真实 WPF/WinForms 进程和菜单事件级自动验证，不是对物理鼠标在任务栏单击图标、系统通知气泡外观或 Windows 专注助手行为的截图验收；“操作进行中”模态确认分支也未在真实长任务中自动点击（未干扰真实 VM 或 USB）。实现不关闭虚拟机，真正的进程退出只由托盘退出或系统结束会话触发。

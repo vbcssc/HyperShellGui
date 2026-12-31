@@ -2,7 +2,7 @@
 param([ValidateSet("Release")][string]$Configuration = "Release", [string]$Runtime = "win-x64")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$version = "1.6.5"
+$version = "1.6.6"
 $name = "HyperShellGui-$version-$Runtime"
 $artifacts = Join-Path $root "artifacts"
 $release = Join-Path $artifacts "release"
@@ -27,7 +27,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $bundle "docs") -Force | Out-Null
     foreach ($doc in @("docs/development-plan.md", "docs/VALIDATION.md")) { $src = Join-Path $root $doc; if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $bundle "docs") -Force } }
     if (Test-Path -LiteralPath (Join-Path $root "docs/images")) { Copy-Item -LiteralPath (Join-Path $root "docs/images") -Destination (Join-Path $bundle "docs/images") -Recurse -Force }
-    $required = @("LICENSE", "HyperShellGui.exe", "HyperShell.Worker.exe", "HyperShell.Worker.dll", "HyperShell.Worker.runtimeconfig.json", "HyperShell.Contracts.dll", "HyperShell.Host.ps1", "coreclr.dll", "hostfxr.dll", "PresentationFramework.dll", "wpfgfx_cor3.dll")
+    $required = @("LICENSE", "HyperShellGui.exe", "HyperShell.Worker.exe", "HyperShell.Worker.dll", "HyperShell.Worker.runtimeconfig.json", "HyperShell.Contracts.dll", "HyperShell.Host.ps1", "coreclr.dll", "hostfxr.dll", "PresentationFramework.dll", "wpfgfx_cor3.dll", "System.Windows.Forms.dll", "System.Drawing.Common.dll")
     foreach ($file in $required) { if (-not (Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) { throw "Published bundle is missing $file" } }
     $hostPath = Join-Path $bundle "HyperShell.Host.ps1"
     $bytes = [IO.File]::ReadAllBytes($hostPath); if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { throw "Host script must remain UTF-8 with BOM for Windows PowerShell 5.1" }

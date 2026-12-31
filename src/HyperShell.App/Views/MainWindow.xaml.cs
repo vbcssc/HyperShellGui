@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using HyperShell.App.Services;
@@ -19,18 +20,83 @@ namespace HyperShell.App.Views;
 public partial class MainWindow : Window
 {
     readonly MainViewModel _vm;
+    readonly bool _closeToTray;
+    TrayIconHost? _tray;
+    bool _exitRequested;
     readonly Dictionary<Guid, Process> _consoles = new();
     ICollectionView? _view; DispatcherTimer? _timer; bool _loaded;
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
-    public MainWindow(IBackendClient backend)
+    public MainWindow(IBackendClient backend, bool closeToTray = true)
     {
-        InitializeComponent(); _vm = new MainViewModel(backend); DataContext = _vm; _view = CollectionViewSource.GetDefaultView(_vm.Vms); _view.Filter = FilterVm; _loaded = true;
+        _closeToTray = closeToTray; InitializeComponent(); _vm = new MainViewModel(backend); DataContext = _vm; _view = CollectionViewSource.GetDefaultView(_vm.Vms); _view.Filter = FilterVm; _loaded = true;
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) }; _timer.Tick += async (_, _) => { if (!IsVisible || WindowState == WindowState.Minimized) return; await _vm.PollAsync(); UpdateCount(); };
         Loaded += async (_, _) => { ApplyTheme(false); await _vm.InitializeAsync(); _timer.Start(); UpdateCount(); };
-        Closed += async (_, _) => { _timer?.Stop(); await backend.DisposeAsync(); };
-        Closing += (_, e) => { if (_vm.IsBusy && MessageBox.Show(this, "仍有操作在执行。直接退出不会撤回 Hyper-V 已接受的命令，且可能无法确认结果。仍要退出吗？", "Hyper-V 操作进行中", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) e.Cancel = true; };
+        Closed += async (_, _) => { _timer?.Stop(); _tray?.Dispose(); _tray = null; await backend.DisposeAsync(); };
+        Closing += OnClosing;
+        if (_closeToTray) Application.Current.SessionEnding += (_, _) => { _exitRequested = true; _timer?.Stop(); };
+    }
+
+    void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (_closeToTray && !_exitRequested) { e.Cancel = true; if (IsVisible) HideToTray(); return; }
+        if (!_exitRequested && _vm.IsBusy && MessageBox.Show(this, "仍有操作在执行。直接退出不会撤回 Hyper-V 已接受的命令，且可能无法确认结果。仍要退出吗？", "Hyper-V 操作进行中", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) e.Cancel = true;
+    }
+
+    void HideToTray()
+    {
+        EnsureTray();
+        _timer?.Stop();
+        Hide();
+        _vm.AddActivity("INFO", "主窗口已最小化到托盘", "HyperShellGui 仍在运行；单击托盘图标恢复，右键选择“退出 HyperShellGui”可退出。");
+        _tray?.NotifyHiddenOnce();
+    }
+
+    void EnsureTray()
+    {
+        if (_tray is not null) return;
+        _tray = new TrayIconHost();
+        _tray.RestoreRequested += RestoreFromTray;
+        _tray.ExitRequested += ExitFromTray;
+    }
+
+    void RestoreFromTray()
+    {
+        if (_exitRequested) return;
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        var handle = new WindowInteropHelper(this).Handle;
+        if (handle != IntPtr.Zero) SetForegroundWindow(handle);
+        if (!_timer!.IsEnabled) _timer.Start();
+    }
+
+    void ExitFromTray()
+    {
+        if (_exitRequested) return;
+        if (_vm.IsBusy)
+        {
+            RestoreFromTray();
+            if (MessageBox.Show(this, "仍有操作在执行。直接退出不会撤回 Hyper-V 已接受的命令，且可能无法确认结果。仍要退出吗？", "Hyper-V 操作进行中", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+        }
+        _exitRequested = true;
+        _timer?.Stop();
+        Close();
+    }
+
+    internal async Task RunTrayDiagnosticAsync(string path)
+    {
+        var lines = new List<string> { $"STARTED visible={IsVisible} state={WindowState}" };
+        Close();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        lines.Add($"AFTER_CLOSE visible={IsVisible} hidden={!IsVisible} trayCreated={_tray is not null} exitRequested={_exitRequested}");
+        _tray!.InvokeShowItemForDiagnostics();
+        await Task.Delay(150);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        lines.Add($"AFTER_SHOW_MENU visible={IsVisible} state={WindowState} timer={_timer?.IsEnabled} exitRequested={_exitRequested}");
+        await File.WriteAllLinesAsync(path, lines);
+        _tray.InvokeExitItemForDiagnostics();
     }
 
     bool FilterVm(object o)

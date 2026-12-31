@@ -3,12 +3,14 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>HyperShellGui</AssemblyName>
     <RootNamespace>HyperShell.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\HyperShellGui.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="..\HyperShell.Contracts\HyperShell.Contracts.csproj" /></ItemGroup>
+  <ItemGroup><Using Remove="System.Windows.Forms" /><Using Remove="System.Drawing" /></ItemGroup>
   <ItemGroup><Resource Include="Assets\HyperShellGui.ico" /></ItemGroup>
   <ItemGroup><Resource Include="..\..\docs\development-plan.md" Link="Resources\development-plan.md" /></ItemGroup>
 </Project>
