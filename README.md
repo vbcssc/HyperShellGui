@@ -236,7 +236,7 @@ pwsh -NoProfile -File scripts/publish.ps1 -Configuration Release
 2. `scripts/audit-host.ps1`：PowerShell 5.1 AST 与 BOM、真实 Hyper-V 模块元数据反射核对命名参数和对象属性、在内存中抽取执行指标函数。
 3. `scripts/test-host-rules.ps1`：从真实宿主 AST 提取写处理器，用模拟 cmdlet 验证虚拟机状态闸门、固件启动顺序、磁盘引用/父链/重解析点保护、移动和错误处理边界。模拟不能替代真实主机验收。
 
-`scripts/publish.ps1 -Configuration Release` 分别自包含发布 Worker 与 App 到 `artifacts/publish/`，合并为 `HyperShellGui-<version>-win-x64`，复制 README、文档、截图和 Linux 助手源码，检查必需运行时和 Host BOM，随后生成 `artifacts/release/HyperShellGui-<version>-win-x64.zip` 与 `.sha256.txt`。
+`scripts/publish.ps1 -Configuration Release` 分别自包含发布 Worker 与 App 到 `artifacts/publish/`，合并为 `HyperShellGui-<version>-win-x64`，复制 LICENSE、README、文档、截图和 Linux 助手源码，检查必需运行时和 Host BOM，随后生成 `artifacts/release/HyperShellGui-<version>-win-x64.zip` 与 `.sha256.txt`。
 
 最终 ZIP 使用标准正斜线路径，并带一个与文件同名的版本顶层目录。发布脚本写完归档后会重新打开 ZIP，断言每个条目都位于该目录下、没有散落文件，且归档文件数等于发布目录；提取并运行验证见 [验证记录 §23](docs/VALIDATION.md)。
 
@@ -274,3 +274,9 @@ pwsh -NoProfile -File scripts/publish.ps1 -Configuration Release
 - [docs/VALIDATION.md](docs/VALIDATION.md)：开发与验证记录，含原生剪贴板、USB/IP、文件移动、菜单重排和 ZIP 布局的逐项证据。
 - [docs/development-plan.md](docs/development-plan.md)：十轮需求访谈形成的开发计划与验收设计。计划是最初意图；实际演变、偏差和当前边界以本 README 与验证记录为准。
 - [docs/images/](docs/images/)：发布说明使用的脱敏 WPF 演示截图；旧版本、暴露真实环境信息或已过期的临时证据不纳入公开仓库。
+
+## 许可证
+
+本项目采用 **MIT License**，版权所有 © 2026 vbcssc。你可以使用、复制、修改、合并、发布、分发、再许可和/或销售本软件，但分发软件或重要部分时必须保留版权声明和许可声明。软件按“原样”提供，不附带任何明示或暗示担保。
+
+完整条款见 [LICENSE](LICENSE)。自包含便携包同样附带该许可证文本。

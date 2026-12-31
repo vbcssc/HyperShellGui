@@ -22,11 +22,12 @@ try {
     Copy-Item -Path (Join-Path $workerStage "*") -Destination $bundle -Recurse -Force
     Copy-Item -Path (Join-Path $appStage "*") -Destination $bundle -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination (Join-Path $bundle "README.md") -Force
+    Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination (Join-Path $bundle "LICENSE") -Force
     Copy-Item -LiteralPath (Join-Path $root "guest") -Destination (Join-Path $bundle "guest") -Recurse -Force
     New-Item -ItemType Directory -Path (Join-Path $bundle "docs") -Force | Out-Null
     foreach ($doc in @("docs/development-plan.md", "docs/VALIDATION.md")) { $src = Join-Path $root $doc; if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $bundle "docs") -Force } }
     if (Test-Path -LiteralPath (Join-Path $root "docs/images")) { Copy-Item -LiteralPath (Join-Path $root "docs/images") -Destination (Join-Path $bundle "docs/images") -Recurse -Force }
-    $required = @("HyperShellGui.exe", "HyperShell.Worker.exe", "HyperShell.Worker.dll", "HyperShell.Worker.runtimeconfig.json", "HyperShell.Contracts.dll", "HyperShell.Host.ps1", "coreclr.dll", "hostfxr.dll", "PresentationFramework.dll", "wpfgfx_cor3.dll")
+    $required = @("LICENSE", "HyperShellGui.exe", "HyperShell.Worker.exe", "HyperShell.Worker.dll", "HyperShell.Worker.runtimeconfig.json", "HyperShell.Contracts.dll", "HyperShell.Host.ps1", "coreclr.dll", "hostfxr.dll", "PresentationFramework.dll", "wpfgfx_cor3.dll")
     foreach ($file in $required) { if (-not (Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) { throw "Published bundle is missing $file" } }
     $hostPath = Join-Path $bundle "HyperShell.Host.ps1"
     $bytes = [IO.File]::ReadAllBytes($hostPath); if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { throw "Host script must remain UTF-8 with BOM for Windows PowerShell 5.1" }
