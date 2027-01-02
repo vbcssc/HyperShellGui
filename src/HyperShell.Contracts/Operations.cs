@@ -12,12 +12,13 @@ public enum OperationId
     StartVm, ShutdownVm, TurnOffVm, SuspendVm, ResumeVm, ResetVm, SaveVm, DiscardSavedState,
     OpenConsole, SetVmNotes, RenameVm, CreateVm,
     SetVmCpu, SetVmMemory, AddVmNic, RemoveVmNic, ConnectVmNic, DisconnectVmNic,
-    AddVmDisk, CreateAndAttachVmDisk, RemoveVmDisk, SetVmDvd, AddVmDvd, RemoveVmDvd, SetBootOrder,
+    AddVmDisk, CreateAndAttachVmDisk, RemoveVmDisk, ReclaimVmDiskSpace, ConvertVmDisk, SetVmDvd, AddVmDvd, RemoveVmDvd, SetBootOrder,
     CreateCheckpoint, RestoreCheckpoint, DeleteCheckpoint,
     SetHostPaths, SetEnhancedSessionMode, CreateSwitch, UpdateSwitch, DeleteSwitch,
     ExportVm, ImportVm, CloneVm, DeleteVm,
     GetVmUsbForwarding, EnableVmUsbForwarding, DisableVmUsbForwarding, AttachVmUsbDevice, ReleaseVmUsbDevice,
-    GetVmFileLocations, MoveVm,
+    GetVmFileLocations, MoveVm, GetDiskConversionRecovery,
+    GetImageConverterStatus, InspectImageFile, ConvertImageFile,
 }
 
 public sealed class RequestEnvelope
@@ -93,6 +94,8 @@ public static class OperationCatalog
         W(OperationId.AddVmDisk, "挂载已有磁盘", RiskLevel.Normal, Off),
         W(OperationId.CreateAndAttachVmDisk, "新建并挂载磁盘", RiskLevel.Normal, Off),
         W(OperationId.RemoveVmDisk, "移除磁盘挂载", RiskLevel.Disruptive, Off),
+        W(OperationId.ReclaimVmDiskSpace, "回收磁盘空间", RiskLevel.Disruptive, Off),
+        W(OperationId.ConvertVmDisk, "转换磁盘格式", RiskLevel.Disruptive, Off),
         W(OperationId.SetVmDvd, "挂载或更换 ISO", RiskLevel.Normal, Off),
         W(OperationId.AddVmDvd, "添加虚拟光驱", RiskLevel.Normal, Off),
         W(OperationId.RemoveVmDvd, "移除虚拟光驱", RiskLevel.Disruptive, Off),
@@ -115,7 +118,11 @@ public static class OperationCatalog
         W(OperationId.AttachVmUsbDevice, "转发 USB 设备到虚拟机", RiskLevel.Disruptive, Running),
         W(OperationId.ReleaseVmUsbDevice, "停止转发 USB 设备", RiskLevel.Disruptive, AnyState),
         R(OperationId.GetVmFileLocations, "读取虚拟机文件位置", AnyState),
+        R(OperationId.GetDiskConversionRecovery, "读取磁盘转换恢复状态"),
         W(OperationId.MoveVm, "移动虚拟机文件", RiskLevel.Disruptive, Off),
+        R(OperationId.GetImageConverterStatus, "读取映像转换引擎状态"),
+        R(OperationId.InspectImageFile, "检测独立磁盘映像"),
+        W(OperationId.ConvertImageFile, "转换独立磁盘映像", RiskLevel.Normal),
     }.ToDictionary(d => d.Id);
 
     public static OperationDescriptor Get(OperationId id) => Descriptors.TryGetValue(id, out var d) ? d : throw new ArgumentOutOfRangeException(nameof(id));

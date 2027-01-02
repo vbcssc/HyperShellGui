@@ -14,7 +14,7 @@ public static class RequestValidator
         [OperationId.AddVmNic] = new[] { "switchName" }, [OperationId.RemoveVmNic] = new[] { "adapterName" },
         [OperationId.ConnectVmNic] = new[] { "adapterName", "switchName" }, [OperationId.DisconnectVmNic] = new[] { "adapterName" },
         [OperationId.AddVmDisk] = new[] { "path" }, [OperationId.CreateAndAttachVmDisk] = new[] { "path", "sizeGB", "dynamic" },
-        [OperationId.RemoveVmDisk] = new[] { "path" }, [OperationId.SetVmDvd] = new[] { "path" }, [OperationId.AddVmDvd] = new[] { "path" },
+        [OperationId.RemoveVmDisk] = new[] { "path" }, [OperationId.ReclaimVmDiskSpace] = new[] { "path" }, [OperationId.ConvertVmDisk] = new[] { "path", "destinationPath", "vhdType", "switchToConverted" }, [OperationId.GetDiskConversionRecovery] = Array.Empty<string>(), [OperationId.SetVmDvd] = new[] { "path" }, [OperationId.AddVmDvd] = new[] { "path" },
         [OperationId.RemoveVmDvd] = new[] { "controllerNumber", "controllerLocation" }, [OperationId.SetBootOrder] = new[] { "devices" },
         [OperationId.CreateCheckpoint] = new[] { "name" }, [OperationId.RestoreCheckpoint] = new[] { "snapshotId" },
         [OperationId.DeleteCheckpoint] = new[] { "snapshotId", "includeChildren" },
@@ -27,13 +27,16 @@ public static class RequestValidator
         [OperationId.GetVmUsbForwarding] = Array.Empty<string>(), [OperationId.DisableVmUsbForwarding] = Array.Empty<string>(),
         [OperationId.EnableVmUsbForwarding] = new[] { "sshHost", "sshPort", "sshUser", "keyPath" }, [OperationId.AttachVmUsbDevice] = new[] { "busId" }, [OperationId.ReleaseVmUsbDevice] = new[] { "persistedGuid" },
         [OperationId.GetVmFileLocations] = Array.Empty<string>(), [OperationId.MoveVm] = new[] { "destinationPath" },
+        [OperationId.GetImageConverterStatus] = Array.Empty<string>(), [OperationId.InspectImageFile] = new[] { "sourcePath" },
+        [OperationId.ConvertImageFile] = new[] { "sourcePath", "destinationPath", "targetFormat", "verify" },
     };
 
     static readonly HashSet<OperationId> HostLevel = new()
     {
         OperationId.ListVms, OperationId.GetHostInfo, OperationId.GetMetrics, OperationId.ListSwitches,
         OperationId.CreateVm, OperationId.SetHostPaths, OperationId.SetEnhancedSessionMode,
-        OperationId.CreateSwitch, OperationId.UpdateSwitch, OperationId.DeleteSwitch, OperationId.ImportVm, OperationId.OpenConsole,
+        OperationId.CreateSwitch, OperationId.UpdateSwitch, OperationId.DeleteSwitch, OperationId.ImportVm, OperationId.OpenConsole, OperationId.GetDiskConversionRecovery,
+        OperationId.GetImageConverterStatus, OperationId.InspectImageFile, OperationId.ConvertImageFile,
     };
 
     public static bool TryValidate(RequestEnvelope request, out string error)
@@ -98,6 +101,12 @@ public static class RequestValidator
             case OperationId.CreateAndAttachVmDisk:
                 if (!Path(a, "path", out error, ".vhdx", ".vhd")) return false; var size = ArgReader.Double(a, "sizeGB"); if (size is not > 0 and <= 65536) return Fail(out error, "磁盘大小必须大于 0 且不超过 65536 GB"); if (ArgReader.Bool(a, "dynamic") is null) return Fail(out error, "缺少 dynamic 参数"); return true;
             case OperationId.RemoveVmDisk: return Path(a, "path", out error, ".vhdx", ".vhd");
+            case OperationId.ReclaimVmDiskSpace: return Path(a, "path", out error, ".vhdx");
+            case OperationId.ConvertVmDisk:
+                if (!Path(a, "path", out error, ".vhd", ".vhdx") || !Path(a, "destinationPath", out error, ".vhd", ".vhdx")) return false;
+                if (ArgReader.String(a, "vhdType") is not ("Dynamic" or "Fixed")) return Fail(out error, "参数 vhdType 必须是 Dynamic 或 Fixed");
+                if (ArgReader.Bool(a, "switchToConverted") is null) return Fail(out error, "缺少 switchToConverted 参数");
+                return true;
             case OperationId.SetVmDvd: case OperationId.AddVmDvd:
                 var dvd = ArgReader.String(a, "path"); return (string.IsNullOrEmpty(dvd) || (InputRules.IsLocalAbsolutePath(dvd) && dvd!.EndsWith(".iso", StringComparison.OrdinalIgnoreCase))) || Fail(out error, "ISO 路径无效");
             case OperationId.RemoveVmDvd: return PositiveInt(a, "controllerNumber", 0, 63, out error) && PositiveInt(a, "controllerLocation", 0, 63, out error);
@@ -124,6 +133,16 @@ public static class RequestValidator
             case OperationId.AttachVmUsbDevice: return InputRules.IsUsbBusId(ArgReader.String(a, "busId")) || Fail(out error, "USB 总线 ID 格式无效");
             case OperationId.ReleaseVmUsbDevice: return InputRules.IsUsbGuid(ArgReader.String(a, "persistedGuid")) || Fail(out error, "USB 持久化标识必须是 GUID");
             case OperationId.MoveVm: return InputRules.IsLocalDirectoryPath(ArgReader.String(a, "destinationPath")) || Fail(out error, "参数 destinationPath 必须是一个完整的本机目录路径，不能是 UNC、盘符根目录，也不能包含目录穿越、通配符或保留设备名");
+            case OperationId.GetImageConverterStatus: return true;
+            case OperationId.InspectImageFile: return Path(a, "sourcePath", out error, ImageConversionFormats.SourceExtensions);
+            case OperationId.ConvertImageFile:
+                if (!Path(a, "sourcePath", out error, ImageConversionFormats.SourceExtensions)) return false;
+                var targetFormat = ArgReader.String(a, "targetFormat");
+                if (!ImageConversionFormats.IsTargetFormat(targetFormat)) return Fail(out error, "参数 targetFormat 必须是 vhdx、vhd、vdi、vmdk、qcow2、raw 之一（只接受小写规范值）");
+                if (!Path(a, "destinationPath", out error)) return false;
+                if (!ImageConversionFormats.TargetExtensionMatches(targetFormat, ArgReader.String(a, "destinationPath"))) return Fail(out error, "参数 destinationPath 的扩展名必须与 targetFormat 精确对应：vhdx→.vhdx，vhd→.vhd，vdi→.vdi，vmdk→.vmdk，qcow2→.qcow2，raw→.raw 或 .img");
+                if (ArgReader.Bool(a, "verify") is null) return Fail(out error, "缺少 verify 参数，或 verify 不是 JSON 布尔值 true/false");
+                return true;
             default: return true;
         }
     }

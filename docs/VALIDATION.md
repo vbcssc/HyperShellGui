@@ -567,3 +567,120 @@ VirtualBox 的导出到云、移动到编组、创建桌面快捷方式、排序
   进程在菜单退出后正常结束，退出码 0；Debug 与最终自包含 Release 发布版各实测一次，均得到相同结果。说明关闭被拦截为隐藏而非退出、托盘宿主确已创建、恢复后窗口可见且轮询恢复、菜单退出会释放进程。
 - `scripts/test.ps1 -Configuration Release`：**113 项测试通过**，0 失败；PowerShell 5.1 AST/BOM、124 个 Hyper-V cmdlet 调用点/300 个命名参数及模拟写规则通过。自包含 `--demo --screenshot` 诊断仍退出 0，概览图状态栏更新为 v1.6.6；更新 `docs/images/demo-overview.png`。
 - 验证边界：上述为真实 WPF/WinForms 进程和菜单事件级自动验证，不是对物理鼠标在任务栏单击图标、系统通知气泡外观或 Windows 专注助手行为的截图验收；“操作进行中”模态确认分支也未在真实长任务中自动点击（未干扰真实 VM 或 USB）。实现不关闭虚拟机，真正的进程退出只由托盘退出或系统结束会话触发。
+
+## 29. 1.7.0：动态 VHDX 离线回收空间
+
+### 29.1 需求与界面
+
+- 用户要求在各虚拟机的“设置 → 存储与介质”页为每块磁盘增加“回收空间”按钮并实现功能。目标是在不删除磁盘、不格式化来宾文件系统的前提下缩小宿主机上的动态 VHDX 文件。
+- `OperationId.ReclaimVmDiskSpace` 加入类型化白名单，目录标题“回收磁盘空间”、写操作、风险等级 Disruptive，只允许 `Off` 状态且必须携带目标 VM GUID。请求只接受一个经校验的本机绝对 `.vhdx` 路径，拒绝 `.vhd`、UNC、`..`、额外参数、脚本覆盖或缺失/非法 VM。只读预览展示只读挂载、`Optimize-VHD -Mode Full`、卸载，不包含删除命令。
+- 宿主 `GetVmDetail` 对每个挂载盘只读查询 `Get-VHD` 的 `VhdFormat/VhdType` 与 `Get-Item.Length`，在 `VmDiskInfo` 中返回格式、类型、宿主实际文件大小。设置页磁盘行显示例如“SCSI 控制器 0 / 位置 0 · 动态扩展 VHDX · 宿主文件 26.90 GB”，旁边有“回收空间”和“移除挂载”两个按钮。仅 `VHDX + Dynamic` 且 VM 已关机、没有检查点、当前不忙时新按钮启用；固定盘、差异盘、旧式 VHD、运行中或带检查点 VM 的按钮禁用并显示解释性工具提示。
+- 点击后先显示确认框，明确只读挂载与完整压缩、磁盘归属 VM 必须保持关机、可能耗时较长、勿强制终止、建议备份。仍只清理由来宾已丢弃或清零的宿主空闲块，不登录来宾；若 Debian 等删除了文件但未 `fstrim`/清零，文件未必变小。
+- 成功后以信息框和主窗口任务中心同时反馈。结果新增 `diskPath/beforeBytes/afterBytes/freedBytes`；释放为正时显示前后实际大小和释放量，为零时明确说明 Hyper-V 已完成但宿主文件没有变小，不伪装节省。失败时警告查看任务中心；不自动重试或删除磁盘。
+- `MainViewModel` 的按钮可用性使用磁盘类型与当前 VM 状态/检查点数量的多值绑定；`DemoBackend` 也模拟动态盘的元数据与回收会计，仅改内存，不读写真实文件。Worker 对这一个操作把等待上限从 30 分钟提高到 6 小时；GUI 保持异步等待和忙碌遮罩，没有新增取消或进度通道。
+
+### 29.2 宿主安全实现
+
+- `Invoke-ReclaimVmDiskSpace` 在任何写操作前逐项验证：VM 已关机；路径是当前 VM 唯一挂载项且为 `.vhdx`；VM 无检查点；文件存在且非重解析点；`Get-VHD` 确认格式为 VHDX、类型恰为 Dynamic、没有 `ParentPath`。固定 VHDX、差异/检查点盘、旧式 VHD、缺失文件、非挂载到本 VM 的磁盘全部拒绝。
+- `Assert-CompactDiskUnreferenced` 枚举其他每台 VM 的当前硬盘与检查点 `HardDrives`，沿每条链逐级读取 `ParentPath`：目标路径若是其他 VM 的直接磁盘、其差异盘或检查点链的父盘即 `RESOURCE_BUSY`。其他 VM 枚举、链读取、缺失父盘或循环导致无法确认时同样 fail closed，尚未执行挂载。没有父链的无关 VM 不影响目标。
+- 实际调用顺序严格为 `Mount-VHD -Path <选中路径> -ReadOnly` → `Optimize-VHD -Path <同一路径> -Mode Full` → `Dismount-VHD -Path <同一路径>`。宿主不接收用户选择的 cmdlet 或 Mode，不调用 `New-VHD`、`Resize-VHD`、格式化、删除或重命名磁盘/C: 下其他文件。操作只改变 VHDX 的宿主文件分配，最大容量保持不变。
+- 错误区分：`INVALID_STATE`（状态或检查点）、`VM_NOT_FOUND`（不归属当前 VM）、`VALIDATION_FAILED`（不支持的格式/类型/重解析点）、`PATH_INVALID`（文件缺失或不可读）、`RESOURCE_BUSY`（共享/父链依赖或无法核对）、`COMPACT_MOUNT_FAILED`（只读挂载失败，未压缩）、`COMPACT_FAILED`（压缩命令失败）、`COMPACT_UNMOUNT_FAILED`（Optimize 返回但卸载失败，不能确认最终状态）、`COMPACT_UNCONFIRMED`（返回后无法重读文件长度）。挂载成功后无论 Optimize 成功或抛错都会尝试卸载；失败不会伪报释放量。
+
+### 29.3 测试与真实压缩证据
+
+- `scripts/test.ps1 -Configuration Release`：**122 项单元/合同测试通过**，0 失败。新增 `DiskReclaimContractTests` 覆盖目录属性、只接受本 VM 的 `.vhdx` 路径及拒绝额外键/脚本/UNC/穿越、带单引号路径的只读挂载/Full/Dismount 预览、只有动态 VHDX 合格、磁盘元数据和结果字段往返。原有 113 项继续通过。
+- PowerShell 5.1 静态审计与 BOM 检查通过；Hyper-V 模块元数据反射核对 **135 个 cmdlet 调用点、323 个命名参数**，包含 `Mount-VHD`、`Optimize-VHD`、`Dismount-VHD`；模拟写规则全部通过。`scripts/test-host-rules.ps1` 抽取真实 `Assert-CompactDiskUnreferenced`、`Invoke-ReclaimVmDiskSpace`，用内存 cmdlet 模拟验证：成功时只读挂载正确、`Mode=Full`、已卸载、字节差额与实际缩小的模拟文件一致；无收益返回 0；Running、带检查点、未挂载到所选 VM、`.vhd`、固定/差异/VHD、带父盘、缺失文件、重解析点均不调用挂载；其他 VM 直接共享、作为其差异子盘或多级父盘、检查点父链依赖均拒绝且不挂载；其他 VM 枚举或链读取失败也不挂载；无关有效链允许；挂载失败无压缩/卸载；Optimize 失败仍卸载；Optimize 已返回但卸载失败报独立非成功状态；全路径没有删除测试磁盘或 VM 的调用。
+- **真实 Hyper-V 端到端探针（仅专用一次性资源）**：在 ignored 的测试目录创建唯一 `HSG-Test-Compact-a7f3c9e1`，新建 128 MiB 动态 VHDX，最初文件 4,194,304 字节。仅以管理员身份把该专用测试盘临时宿主挂载为可写，直接向对应物理盘对象顺序写入约 48 MiB 非零模式；分配后的 VHDX 为 **71,303,168 字节**。再回到偏移 0 写入零覆盖同一区域、刷新并卸载，模拟宿主可识别的空闲零块。随后创建同名的 Off 状态第 2 代临时 VM 并挂载该 VHDX，用 UTF-8 JSON 通过真实管理员 `HyperShell.Host.ps1` 进程发送 `ReclaimVmDiskSpace`，没有绕过宿主直接调用压缩函数。
+- 真实宿主返回 `ok=true`，`beforeBytes=71303168`、`afterBytes=4194304`、`freedBytes=67108864`（64 MiB）；宿主内 `Get-Item.Length` 实测同值，`Get-VHD` 显示仍为 Dynamic/VHDX、已不挂在宿主机，VM 仍 Off。探针日志记录 `REAL_PROBE_PASS`。`finally` 中按本次 VM ID 移除临时注册并清理本次唯一工作目录，记录 `CLEANUP_VM_OK`、`CLEANUP_VHD_OK`、`CLEANUP_WORK_REMOVED=True`。未对用户的真实业务 VM 执行压缩、挂载写、格式化或删除。
+- **证据边界**：真实实验证明产品宿主可在当前 Hyper-V 上实际回收已清零块并正确报告大小；它没有证明 Debian/ext4 在此配置下会自动把删除文件的全部空闲块交给 VHDX。来宾内 `fstrim`、ext4 清零、LUKS、多分区、大文件长时间运行、超时或物理断电中断仍属于使用条件/未自动化验收范围，不应把探针结果解读为对这些场景的保证。物理鼠标点击新按钮、确认框和信息框外观未做人工验收；界面通过真实 WPF 自渲染、绑定检查和 handler 编译确认。
+- 调试版 `--demo --select Windows10-Base --settings-shot ... --settings-section storage` 自渲染退出 0，实际画面显示动态扩展 VHDX、宿主文件 26.90 GB 与可用的“回收空间”按钮；`docs/images/vm-settings.png` 更新为这张存储页，`docs/images/demo-overview.png` 更新为主状态栏 v1.7.0。两者均为脱敏 Demo 的内存数据。
+- 真实写入只用于明确命名的 `HSG-Test-Compact-*` 临时磁盘/VM；探针早期版本因测试脚本写入偏移与标准输入编码问题失败时均已清理，没有留下测试 VM 或工作 VHDX，也没有改写任何用户 VM。
+
+### 29.4 1.7.0 发布回归
+
+- 最终 Release 树运行 `scripts/test.ps1 -Configuration Release`：122 项通过、0 失败；静态审计 135 个 Hyper-V 调用点/323 个命名参数与全部模拟写规则通过。
+- `scripts/publish.ps1 -Configuration Release` 退出 0，自包含 win-x64 bundle 共 **479 个文件**；32×32 可执行文件图标与源 ICO 全像素一致，`LICENSE`、Host BOM、运行库、单版本顶层目录与 ZIP 文件数检查通过。`unzip -t` 无压缩数据错误，`sha256sum -c` 返回 OK。
+- 最终包为 `artifacts/release/HyperShellGui-1.7.0-win-x64.zip`，同目录生成同名 `.sha256.txt`；最终文件字节数与 SHA-256 以发布脚本输出和 sidecar 为准，不写入会被打进同一 ZIP 的本文档（避免文档内容改变压缩包哈希的自引用问题）。构建产物、探针脚本、日志和截图仍只在 ignored 的 `artifacts/`，未纳入版本控制。
+- 自包含发布版 `--demo` 实际进程以管理员运行：主界面 `--screenshot` 退出 0，状态栏显示 v1.7.0；`--select Windows10-Base --settings-section storage --settings-shot` 退出 0，生成的存储页截图与仓库 `docs/images/vm-settings.png` SHA-256 相同，确认发布包 UI 含新按钮。该轮发布后验证没有启动真实虚拟机或调用压缩，真实压缩证据来自 §29.3 的独立一次性探针。
+- 本轮未创建 Git 提交、未推送远端、未发布 GitHub Release；交付为工作树改动与本机生成的自包含 1.7.0 包。
+
+## 30. 1.8.0：离线转换磁盘格式
+
+### 30.1 需求、界面与用户可见行为
+
+- 用户在确认推荐的“转换并切换新盘”方案后要求开始开发。范围为 Hyper-V 原生独立 VHD/VHDX 的离线格式或分配类型转换：VHD ↔ VHDX、固定大小 ↔ 动态扩展；目标是始终保留源文件的新文件。第三方 VDI/VMDK/QCOW2/raw 转换、差异盘转换和独立磁盘工具不在此版本范围。
+- 契约新增写操作 `ConvertVmDisk`（显示名“转换磁盘格式”，Disruptive，仅允许 Off）。参数严格限定为源与目标 `.vhd`/`.vhdx` 路径、`vhdType` 恰为 `Dynamic`/`Fixed`、以及布尔 `switchToConverted`；拒绝额外参数和任意脚本。新增只读宿主级操作 `GetDiskConversionRecovery`，读取本轮启动时的恢复通知。
+- 设置 → 存储与介质：每块磁盘行现在显示实际格式/类型、宿主文件大小和虚拟容量，并在“回收空间”旁增加“转换格式…”。仅当 VM 已关机、没有检查点、磁盘是独立固定/动态 VHD/VHDX 且非忙时启用；后端再次校验真实状态与归属。
+- 新增原生 WPF `DiskConvertDialog`：只读显示源路径、格式/类型、虚拟容量、实际宿主大小及控制器位置；可选 VHDX（推荐）或旧式 VHD，动态扩展（推荐）或固定大小；目标路径可编辑或浏览另存。同目录新文件名建议随选项更新并避免格式/类型与源完全相同的默认无操作。
+- 向导显示目标卷可用空间和预检下限：固定目标按虚拟容量预留，动态目标按源盘当前宿主大小加 64 MiB 估算。正式模式阻止不存在目录、无绝对路径、错误扩展名、同源路径、已有目标、无操作、旧式 VHD 超过 2040 GB 和已知空间不足。演示模式不读取真实卷或磁盘、不写入文件，只验证交互和自渲染。
+- “成功后让虚拟机改用新磁盘（原文件始终保留）”默认勾选。取消勾选仍执行转换和校验，但重新挂回原盘，只留下独立新文件。成功、失败、结果核对字段不完整都分别反馈；成功信息列出新旧路径、目标类型/格式、虚拟容量和实际文件大小，并建议先启动验证新盘。全程没有删除原盘的界面选项或后端参数。
+
+### 30.2 宿主编排、失败语义与持久化恢复
+
+- `Invoke-ConvertVmDisk` 在写前预检：VM Off、源是当前 VM 唯一挂载的独立盘、无检查点、目标不存在且父目录存在、源文件存在且非重解析点、实际格式与扩展名一致、类型是 Fixed/Dynamic、无父盘、目标组合确实不同、旧 VHD 容量限制、目标卷空间下限及现有引用扫描。扫描复用 `Assert-CompactDiskUnreferenced`（仅增加用途文案参数），同样沿其他 VM/检查点的整条父链 fail closed。
+- 记录写入 `%ProgramData%\HyperShellGui\pending-disk-conversion.json`，内容包括版本、VM GUID/名称、源与目标绝对路径、目标类型/格式、是否切换、控制器类型/编号/位置、启动项签名、UTC 开始时间和阶段。先在同目录写临时文件，再用原子替换更新，避免半写；这是本机运行恢复数据，不在公开仓库或 ZIP。
+- 执行顺序：写 `prepared` → `Remove-VMHardDiskDrive` 解除唯一源挂载并校验 → 更新 `sourceDetached` → `Convert-VHD -Path <源> -DestinationPath <新> -VHDType Dynamic|Fixed`。代码固定白名单命令，没有 `-DeleteSource`、删除、格式化、初始化或用户选择脚本。Worker 对该操作的等待上限提高到与回收相同的 6 小时；界面异步不确定忙碌，无取消或字节进度。
+- 转换返回后 `Get-VHD` 核对目标存在、非重解析点、VHDX/VHD、目标类型、ParentPath 为空、虚拟容量与源完全相同，并读取实际文件大小。成功后经 `Add-VMHardDiskDrive -ControllerType -ControllerNumber -ControllerLocation` 挂回原槽位并重新枚举确认。原启动项签名由 `Get-VMFirmware.BootOrder`（Gen2）或 `Get-VMBios.StartupOrder`（Gen1）在解除挂载前捕获；挂新盘或恢复原盘后用 `Set-VMFirmware`/`Set-VMBios` 按签名恢复并回读，无法核对即不报成功。
+- 失败语义：`Convert-VHD` 抛错立即用持久化记录恢复原盘；目标若留下未完成文件保留并在错误中说明，不挂载、不删除。新盘校验失败同样回滚原盘且保留无效目标供检查。新盘挂载或启动顺序核对失败时删除的只是本次新挂载关系，再恢复原盘；已生成的新文件保留。若回滚本身失败，返回 `CONVERSION_RECOVERY_REQUIRED` 并保留原/目标路径、控制器位置与恢复记录，不伪报成功。
+- 成功后先写 `completed` 阶段再删恢复记录；仅删除记录失败或阶段已完成的遗留记录，下次启动只清理通知，不回切已成功的新盘。其他中断由下次 Host 启动的 `Invoke-PendingConversionRecovery` 读取：原盘已在位则核对启动顺序后清记录；只有新盘仍挂载时仅移除该新挂载并恢复原盘；VM 非 Off 时返回 `pending`、保留记录且不改 VM；记录不可读或缺字段时返回 `error` 并保留证据；绝不删除业务或新磁盘文件。
+- 恢复通知在 GUI 连接后经只读操作读取一次，写入主窗口任务中心的“已恢复/已清理/等待处理/需要检查”活动。DemoBackend 只返回 none，不读取本机恢复文件。所有宿主路径只在本机管理员上下文内使用，不向公开文档写入实际环境路径。
+
+### 30.3 自动测试、模拟回滚与真实数据一致性探针
+
+- `scripts/test.ps1 -Configuration Release`：**138 项单元/合同测试通过**，0 失败。新增 `DiskConvertContractTests`（16 个用例/理论数据行）覆盖目录属性、只读恢复查询、合法组合与严格参数拒绝、额外删除/脚本参数/UNC/穿越拒绝、预览的引号转义与无删除语义、四种原生固定/动态组合的可转换资格、元数据/会计/恢复通知 JSON 往返；原 122 项继续通过。
+- PowerShell 5.1 AST/BOM 与真实 Hyper-V 元数据审计通过：**158 个 cmdlet 调用点、379 个命名参数**全部解析到真实命令参数或别名；新增要求核对的 `Convert-VHD`、`Add-VMHardDiskDrive`、`Remove-VMHardDiskDrive` 均在列。审计同时反射了固件/BIOS 等实际对象。
+- `scripts/test-host-rules.ps1` 从真实 Host AST 提取新函数并用内存/真实临时文件的模拟组合验证：①旧式固定 VHD → 动态 VHDX 成功，源在调用 Convert 前已解除、新盘在 SCSI 0:0、源及目标保留、验证记账真实、记录清除；②VHDX 动态 → 旧式固定 VHD 的容量与实际大小；③仅转换模式恢复原盘且保留新副本；④Running、有检查点、未挂载到所选 VM、同路径、已有目标、无操作、差异盘、带父盘、扩展名/实际格式不符、缺失、重解析点、父目录缺失、共享盘、非法目标类型、旧 VHD 超容量、已有恢复记录都在解除挂载前拒绝。
+- 模拟故障验证 Convert 异常回滚原盘并保留部分目标；返回类型不符触发校验失败、新盘不挂载不删除；新盘挂载失败恢复原盘；启动项签名变化恢复原盘及启动顺序；挂载与回滚均失败时保留记录和两份文件。随后调用实际 `Invoke-PendingConversionRecovery` 模拟重启：恢复原盘到原槽、保留新文件、清除记录并报告 recovered。还验证中断在已挂新盘阶段时只移除新挂载并回原盘；completed 记录只清理不改成功挂载；VM 运行中保持 pending 不改配置、关机后可恢复；损坏记录报错且不改动任何挂载。模拟也证明各路径没有删除源或新目标文件的调用。
+- **真实 Hyper-V 端到端探针（仅一次性 `HSG-Test-Convert-*`）**：在 ignored 的专用工作目录创建 64 MiB 固定旧式 VHD（实际文件 67,109,376 字节）。把该新建专用测试盘临时以管理员宿主挂载为裸盘，向磁盘偏移 0 写入一个确定性的 1 MiB 模式（前部含测试标记），哈希期望为 `gOp362sjIW0NyqLcF5UiaodUzHos2sN9WFn8qF9yKe8=`，卸载后记录原文件 SHA-256 `791E4A25BF3841D8F3AE58699236327B01E25C66C15977A91FFA6DF1FAD11494`。创建同名 Off 第 2 代临时 VM，以唯一 SCSI 0:0 挂载该 VHD。
+- 用 Windows PowerShell 5.1 启动真实管理员 `HyperShell.Host.ps1`，经标准输入发送 UTF-8 JSON `ConvertVmDisk` 请求（源为专用 VHD、目标为新 `.vhdx`、Dynamic、切换 true），不是绕过 Host 直接执行内部函数。Host 先返回真实 `GetVmDetail`，显示 VHD/Fixed、虚拟容量 67,108,864、宿主文件 67,109,376。转换请求约 5,505 ms 后返回 `ok=true`、`switchedToConverted=true`、`originalRetained=true`、目标 VHDX/Dynamic、实际新文件 37,748,736 字节、虚拟容量仍 67,108,864，并给出完整保留原盘的说明。
+- 独立用真实 Hyper-V/文件系统核对：VM 仍 Off，唯一挂载是目标 `.vhdx` 且位于 SCSI 0:0；源 `.vhd` 仍存在，仍报告 VHD/Fixed/64 MiB，整个文件 SHA-256 与转换前一致；目标报告 VHDX/Dynamic、无父盘、相同虚拟容量，实际长度等于返回的 `destinationFileBytes`。只读宿主挂载目标并读取首个 1 MiB，SHA-256 与源写入的确定性模式完全相同，证明该路径的数据内容经转换保留。成功后恢复记录不存在，探针日志 `REAL_PROBE_PASS`。
+- 探针 `finally` 以本次唯一名称/GUID 清理自己的测试 VM、磁盘和工作目录，最终确认无 `HSG-Test-Convert-*` 遗留、无恢复记录、无本次 Host 进程。早期探针运行因 PowerShell 5.1 默认重定向输入带 UTF-8 BOM 及被中断留下专用测试对象，问题限定在探针输入/测试夹具；最终版显式设定无 BOM 输入。中断轮次的专用 VM 和临时工作文件随后逐一按本轮记录清理，未触碰用户真实 VM 或业务磁盘。
+- **证据边界**：真实实验证明产品 Host 在专用测试盘上完成固定旧 VHD → 动态 VHDX、回原槽、保留原文件与读取数据一致；没有在真实 Hyper-V 上穷举全部格式/类型组合，没有把无操作系统的测试盘实际引导进来宾，也没有故意杀进程来实测生产恢复。异常、回滚及恢复命令路径由 simulated-host 规则覆盖；不以模拟替代真实成功路径，也不以一次真实成功夸大全部场景。
+- 真实 WPF 自渲染（1.8.0、Demo 脱敏数据）：加宽后的存储页显示“转换格式… / 回收空间 / 移除挂载”；实际实例化 `DiskConvertDialog` 并渲染，窗口约 660×646，源摘要、格式/类型选项、目标文件、空间估算、保留源盘复选框、黄色警告及开始按钮均可见且未截断。最终 `docs/images/disk-convert-dialog.png` 61,006 字节 SHA-256 `47375230bbede932ac01564b899036e65ea78d30dc3cae83067396c594355c03`，只显示虚构演示路径，卷空间文字为“演示模式：不读取真实磁盘或卷空间，也不会写入文件”。`docs/images/vm-settings.png` 90,106 字节 SHA-256 `00ee562fe8453c58cd4536fc0c33ddf8f6dcdd4a65eac263ea53a78b53782b49`；`docs/images/demo-overview.png` 148,413 字节 SHA-256 `ea9548fb32fb48e43366255feca36531689f565dba5d0d622eed5c534dfbd5e2`。未用物理鼠标操作任务栏或向导按钮；选项事件、验证、宿主协议、模拟执行与真实转换分别验证。
+
+### 30.4 1.8.0 发布回归
+
+- 最终 Release 树运行 `scripts/test.ps1 -Configuration Release`：138 项通过、0 失败；静态审计 158 个 Hyper-V 调用点/379 个命名参数与全部模拟写规则通过。自包含 win-x64 发布包由 `scripts/publish.ps1 -Configuration Release` 生成，bundle 文件数、32×32 图标逐像素核对、Host BOM、LICENSE、单版本顶层目录、归档条目与文件数一致；`unzip -t` 与 `sha256sum -c` 核验见最终发布输出。
+- 最终附件是 `artifacts/release/HyperShellGui-1.8.0-win-x64.zip` 及同目录 `HyperShellGui-1.8.0-win-x64.sha256.txt`；实际字节数和 SHA-256 以发布脚本输出/sidecar 为准，不写回会被打进同一 ZIP 的本文档。自包含发布版还以 `--demo` 实际启动验证主界面、存储页和转换向导自渲染退出 0；产物、探针脚本及日志仅在 ignored `artifacts/`，不纳入版本控制或公开上传。
+- 1.8.0 源码工作树同时包含 §29 的“回收与虚拟容量元数据”改动（此前未提交，现与转换功能一起构成待交付源代码）；两者互不混淆：回收仅优化既有动态 VHDX 的宿主分配，转换只写新文件并保留源盘。没有对用户的真实虚拟机执行转换、回收、挂载写或删除。
+
+## 31. 1.9.0：不依赖 VM 归属的通用独立映像转换
+
+### 31.1 范围、契约与原生界面
+
+- 需求从“转换非当前 VM 的 Hyper-V 磁盘”扩展到 VirtualBox、VMware 等异构格式的独立文件。1.8.0 的 VM 设置内原生 `ConvertVmDisk` 保留；1.9.0 新增 host-level 的 `GetImageConverterStatus`（ReadOnly）、`InspectImageFile`（ReadOnly）、`ConvertImageFile`（Normal 写）。请求不需要也不接受 VM GUID，新增 host-level 路由直接进入 `QemuImageEngine`，不发送管理员 PowerShell Host，不调用任何 Hyper-V cmdlet。
+- 共享模型在 `src/HyperShell.Contracts/ImageConversion.cs`：引擎状态、检测信息、转换结果及 canonical 格式规则。参数白名单严格为状态无参数、检测仅 `sourcePath`、转换仅 `sourcePath,destinationPath,targetFormat,verify`；拒绝额外 `options/qemuArgs/script/deleteSource/compression/vmId` 等、相对/UNC/`..`、错误扩展名和 JSON 字符串形式的布尔值。目标是六种小写 canonical 格式；VHD 只在 qemu 参数中映射为 `vpc`。预览不访问 VM，描述实际固定命令，不承诺输出自动注册。
+- 主窗口顶部增加全局“映像转换…”按钮。新的原生 WPF `DiskImageConvertWindow` 显示引擎状态/版本；引擎不可用、哈希不符时不开放操作。源浏览后只读检测并显示实际格式、虚拟容量、宿主文件大小及拒绝原因；目标六格式、可选另存为、默认深比较；必须单独勾选离线确认。开始后窗口不可关闭且控件禁用，结果用原生信息/警告框区分成功与失败，不自动注册或覆盖。演示后端只作内存模拟并明确标为“演示模拟器”。Windows PowerShell 保持不变且仍为 UTF-8 BOM。
+
+### 31.2 引擎实现、信任与残余风险
+
+- `src/HyperShell.Images` 为无 NuGet 的 .NET 8 类库。默认 `ProcessImageProcessRunner` 使用 `UseShellExecute=false`、重定向 UTF-8 标准流、`ArgumentList` 逐参数传递、无 shell；超时/取消杀进程树。`QemuImageEngine` 使用固定白名单 `info --output=json`、`convert -f <源> -O <目标> <源> <同目录暂存>`、可选 `compare -f <源> -F <目标> <源> <暂存>`，从不说用户选项，不向 PATH 查找引擎。
+- 引擎路径由 Worker 固定为输出目录的 `qemu/qemu-img.exe`，每次可用性检查计算 SHA-256 并要求等于 `d248c5850385c93e74eeb6d33b86052733d03f4c73c89513757998de0ca00f9a`；不匹配返回 `IMAGE_ENGINE_UNTRUSTED`，缺文件/不可执行返回 `IMAGE_ENGINE_UNAVAILABLE`，均不启动。状态解析版本；检测以结构化 JSON 识别格式、虚拟容量、backing/parent 与 encrypted；不合格是正常结果而非崩溃。
+- 输出只写同目标目录的 `.hsg-img-<32hex>.partial`。转换失败、超时、比较失败或提升失败均保留实际存在的暂存、不创建/覆盖最终目标；成功转换且可选 compare 通过后才 `File.Move(overwrite:false)`。`verify:false` 明确 `deepVerified=false`，不冒称完整比较。失败消息仅在实际检测到普通暂存文件时报告已保留路径。
+- **真实探针发现并修复的问题**：qemu-img 对无法识别的字节可回退报告为 raw；仅看 canonical 六格式会把损坏或错标 `.vdi` 当作原始磁盘转换。引擎现要求内容格式与扩展名相符（`.vhd/.vhdx/.vdi/.vmdk/.qcow2` 对应自身，`.raw/.img` 对应 raw），不一致为不合格，`ConvertAsync` 返回 `IMAGE_INVALID_SOURCE` 且不启动 convert。新增 4 组参数化检测用例与 1 个转换拒绝用例，合计 5 个新用例，防止回归。
+- **第三方供应与许可**：Windows 构建来自 Stefan Weil 的 qemu.weilnetz.de/w64，安装器 `qemu-w64-setup-20261218.exe` 的分段下载按发布方 `.sha512` 核对为 `ce9e978ccf715a9cb987c7097ce7e99eb60567af771672eb215895943e89e3e0fa86dafa21394cd4dcfcb9b3f796515c43daa3dd1bef8983917bcc0466a6d2c8`。仅在 ignored 目录展开安装器，按其 PE 导入表取得 qemu-img 与 26 个非系统 DLL 闭包（27 个二进制合计 24,449,944 字节），连同原始 `COPYING`、`COPYING.LIB`、`README.rst`、`VERSION` 固定到 Worker vendor 目录，33 个文件合计 24,499,825 字节。仓库未纳入安装器、整套 1.2 GiB QEMU 或临时探针。根目录 `THIRD-PARTY-NOTICES.md` 写明来源、GPLv2/LGPL 许可材料、版本、哈希和担保边界；不改写 HyperShell 自身 MIT 许可。
+- **未实现的安全加固**：按推荐设计，解析不可信第三方映像的引擎应与管理员 Hyper-V 后端隔离；本次 Engine/Worker 的实际接线仍是提权 Worker 的普通子进程，继承高完整性令牌。它不是 AppContainer/受限令牌/沙箱，也没有自动关联 VirtualBox/VMware 进程或扫描 Hyper-V 挂载证明静默；离线确认是用户明确勾选的声明。该残余风险已在窗口警告、README 安全段与第三方声明中明确披露，不能把哈希固定等同于漏洞隔离。正式对外部署前应优先实现低权限 helper 或独立服务，并完成相应安全测试。
+
+### 31.3 自动测试与发布前回归
+
+- `scripts/test.ps1 -Configuration Release` 最终日志 `artifacts/test-1.9-final.log`：**202 项单元/合同测试通过，0 失败**。其中原 138 项全部保留；新增 `DiskImageContractTests` 25 个用例覆盖 host-level 目录、状态/检测/转换参数白名单、跨平台扩展名、大小写键拒绝、预览实际命令/引号及模型 JSON；`QemuImageEngineTests` 39 项（含新增 5 项）用假 runner 覆盖哈希信任、结构化 info、backing/encrypted、命令精确参数、暂存成功/失败/超时/比较/提升、路径与扩展名拒绝及内容不一致。它们不冒充真实引擎执行。
+- 同次 `test.ps1` 的 PowerShell 5.1 AST/BOM、真实 Hyper-V 元数据与模拟写规则继续全部通过：158 个 cmdlet 调用点、379 个命名参数；原有回收、原生转换、回滚和恢复规则未回退。
+- 手工中间编译：Release 单测从最初 2 条失败（匿名对象序列化驼峰化使大小写测试构造无效、成功文案断言与实际措辞不同）修为通过；Debug App、Release Worker/Images 零编译错误。`git diff --check` 与最终发布脚本补丁的语法在发布回归中检查。
+
+### 31.4 真实 qemu-img 11.2.0 矩阵与负例
+
+- 验收工具是 ignored 的 `artifacts/image-real-probe` .NET 程序，直接引用产品 `QemuImageEngine`，指向同一 SHA-256 的独立最小运行时。它先用真实 qemu-img 生成六个独立自包含源，再调用产品引擎，不替换默认 runner。原始模式是一份 16,537,600 字节 sparse raw，在开始、中部和尾部写入确定性非零 256 KiB 模式；该容量取 VPC CHS 对齐固定点，避免 VHD 几何补齐造成虚假设差异。源实际大小观测：VHD 8,393,216；VHDX 25,165,824；VDI 4,195,328；VMDK 1,048,576；QCOW2 1,310,720；raw 16,537,600 字节。由此可见 VHDX 实际占用可以大于虚拟容量，界面不把虚拟容量称为输出上限。
+- `artifacts/image-real-probe/real-results.json` 与 `real-probe.log`：`matrixTotal=36 ok=36 failures=0`，`REAL_IMAGE_PROBE_PASS`。源与目标各为 VHD、VHDX、VDI、VMDK、QCOW2、raw，每路 `DeepVerified=true`、`SourceRetained=true`、格式映射及会计大小一致、同进程无残留 `.partial`。产品内 compare 之外，探针再用独立 qemu-img 将每个目标转回 raw，其 SHA-256 均等于原始模式；同时重算源文件哈希确认无一被改写。
+- 同一真实探针：取消深验证的一路成功且 `deep=False`；含中文目录和含中文/空格源/目标文件名的一路 `DeepVerified=true`。已有目标写入哨兵内容，返回 `IMAGE_DESTINATION_EXISTS` 且内容仍为 `do-not-overwrite`；真实创建的 qcow2 overlay 被检测为 `HasBackingFile=true, Eligible=false`，转换被 `IMAGE_HAS_BACKING` 拒绝且无输出；真实 LUKS 加密 qcow2 被检测为 `Encrypted=true, Eligible=false`（提示先自行解密），转换被 `IMAGE_ENCRYPTED` 拒绝；4096 字节非映像 `.vdi` 被真实 qemu-img 回退识别为 raw，产品以内容/扩展名不一致判为不合格并返回 `IMAGE_INVALID_SOURCE`，无目标；错误 SHA-256 引擎 `Available=false`、检测为 `IMAGE_ENGINE_UNTRUSTED`，不存在路径 `Available=false`。
+- 瑕疵与边界：初次探针的创建辅助函数先启动进程后追加参数导致自身 `Not enough arguments`，修正探针后真实命令成功，这不是产品 runner 的缺陷；真实首次矩阵暴露的错标/损坏分类问题则已按上节修复并重跑全部通过。矩阵的输入由 qemu-img 自己生成，不等同于真实 VirtualBox/VMware 产品导出镜像；未验证所有 VMDK 子格式、多 extent、快照/父链合并或转换后的来宾可启动性。
+
+### 31.5 真实管理员 Worker 管道端到端
+
+- ignored `artifacts/worker-e2e` 探针启动 Release 构建的真实 `HyperShell.Worker.exe`（不是直接调用 Engine 库），以随机命名管道完成 hello/ready 握手后发送正常 `RequestEnvelope`。真实 Worker 的 HostEngine 正常就绪，`artifacts/worker-e2e/e2e.log` 显示 `IMAGE_WORKER_E2E_PASS`，`failures=0`。
+- `GetImageConverterStatus` 返回可用、版本 11.2.0、深验证可用、六格式；`InspectImageFile` 对上一节真实 VDI 返回 detected=vdi、虚拟 16,537,600、实际 4,195,328、eligible=true；`ConvertImageFile` 在 Worker 串行协议中实际生成 `worker-vdi-to-vmdk.vmdk`：源 VDI 4,195,328 字节保留、目标 VMDK 1,048,576 字节、虚拟容量不变、`deepVerified=true`、无暂存残留（该路耗时约 0.193 秒，仅为本机小模式的观测）。后续向既有目标转换返回 `IMAGE_DESTINATION_EXISTS`；注入额外 `options` 与 UNC 目标在契约验证即返回 `VALIDATION_FAILED`（消息明确“不接受参数 options”）；不存在源返回 `IMAGE_INVALID_SOURCE`。
+- 该验收只发送 host-level 通用映像请求，未创建或操作任何真实业务 VM；Worker 及其子树在探针 finally 中按自有 PID 清理。真实 Worker 与真实引擎组合只覆盖上述 VDI→VMDK 一路，完整 36 组合由 Engine 探针覆盖；两者互不替代。
+
+### 31.6 1.9.0 发布回归与边界
+
+- 发布脚本升级版本 1.9.0，复制固定第三方运行时和原始许可，强制检查 `qemu-img.exe` SHA-256、恰好 26 个非系统 DLL、契约/Images/Worker 必需文件、Host BOM、自包含 runtimeconfig 与嵌入图标；最终 ZIP 和 sidecar 位于 `artifacts/release/HyperShellGui-1.9.0-win-x64.zip`，字节数、文件数、ZIP 完整性、解压后的真实 WPF 演示诊断将由发布回归实测并写入最终交付说明。打包文档不嵌入最终 ZIP 自身的 SHA-256，避免循环改写。
+- 发布验证与实际局限以当时日志及最终交付说明为准；WPF 通用窗口的最终截图来自实际 Release 解压包 `--demo --image-convert-shot` 自渲染，模拟引擎不会写真实映像。真实管理员 Worker 管道确认后端集成，但没有声称已由人工在完整提权 GUI 中逐项点击所有六格式；低权限隔离是仍未实现的加固项。

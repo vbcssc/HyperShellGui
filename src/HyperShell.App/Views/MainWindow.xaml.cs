@@ -125,6 +125,10 @@ public partial class MainWindow : Window
     }
     bool _dark; void Theme_Click(object sender, RoutedEventArgs e) { _dark = !_dark; ApplyTheme(_dark); _vm.AddActivity("INFO", "主题已切换", _dark ? "深色主题" : "浅色主题"); }
 
+    void ImageConvert_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_vm.IsConnected) { MessageBox.Show(this, "尚未连接后台助手。请先重试连接；只有演示模式可在未连接真实 Hyper-V 时模拟映像转换。", "独立磁盘映像转换", MessageBoxButton.OK, MessageBoxImage.Information); return; } var dialog = new DiskImageConvertWindow(_vm) { Owner = this }; dialog.ShowDialog();
+    }
     async void Connect_Click(object sender, RoutedEventArgs e) => await _vm.ConnectAsync();
     async void Refresh_Click(object sender, RoutedEventArgs e) { if (!_vm.IsConnected) await _vm.ConnectAsync(); else await _vm.RefreshAllAsync(true); UpdateCount(); }
 
@@ -332,6 +336,15 @@ public partial class MainWindow : Window
     {
         var window = new VmSettingsWindow(_vm) { Owner = this }; window.Show();
         await Task.Delay(1200); window.SelectSection(section); await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); await Task.Delay(250); window.UpdateLayout(); window.SaveDiagnosticScreenshot(path); window.Close();
+    }
+    public async Task CaptureConvertDiagnosticAsync(string path)
+    {
+        var disk = _vm.SelectedDetail?.Disks.FirstOrDefault(); if (disk is null) return; var dialog = new DiskConvertDialog(this, disk, _vm.IsDemo) { Owner = this }; dialog.Show();
+        await Task.Delay(400); await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); dialog.UpdateLayout(); var content = (FrameworkElement)dialog.Content; await File.WriteAllTextAsync(path + ".txt", "window=" + dialog.ActualWidth + "x" + dialog.ActualHeight + " desired=" + dialog.DesiredSize + " width=" + dialog.Width + " height=" + dialog.Height + " root=" + content.ActualWidth + "x" + content.ActualHeight + " rootDesired=" + content.DesiredSize); dialog.SaveDiagnosticScreenshot(path); dialog.Close();
+    }
+    public async Task CaptureImageConvertDiagnosticAsync(string path)
+    {
+        var dialog = new DiskImageConvertWindow(_vm) { Owner = this }; dialog.Show(); await dialog.PrepareDiagnosticAsync(@"D:\Lab Images\ubuntu-appliance.vmdk", @"D:\Lab Images\ubuntu-appliance.vhdx", "vhdx"); await Task.Delay(300); await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); dialog.UpdateLayout(); await File.WriteAllTextAsync(path + ".txt", "window=" + dialog.ActualWidth + "x" + dialog.ActualHeight + " desired=" + dialog.DesiredSize + " width=" + dialog.Width + " height=" + dialog.Height); dialog.SaveDiagnosticScreenshot(path); dialog.Close();
     }
     public async Task CaptureMoveDiagnosticAsync(string path)
     {

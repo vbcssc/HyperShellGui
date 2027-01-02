@@ -83,6 +83,35 @@ public partial class VmSettingsWindow : Window
         var f = FormDialog.Show(this, "新建空白磁盘", "创建并挂载新的 VHDX", "文件必须尚不存在，父目录必须已存在。新建文件不会格式化；客户机内仍需初始化磁盘。", new[] { new FormField { Key = "path", Label = "磁盘文件完整路径（.vhdx / .vhd）", Value = suggested }, new FormField { Key = "sizeGB", Label = "大小（GB）", Value = "16" }, new FormField { Key = "dynamic", Label = "动态扩展磁盘（取消勾选为固定大小）", Value = "true", Kind = "checkbox" } }); if (f is null) return; if (!double.TryParse(f["sizeGB"], NumberStyles.Float, CultureInfo.InvariantCulture, out var gb) || !(gb > 0 && gb <= 65536)) { Warn("输入无效", "磁盘大小必须在 0–65536 GB 之间。"); return; } await _vm.ExecuteOperationAsync(OperationId.CreateAndAttachVmDisk, new Dictionary<string, object?> { ["path"] = f["path"], ["sizeGB"] = gb, ["dynamic"] = f["dynamic"] == "true" });
     }
     async void RemoveDisk_Click(object sender, RoutedEventArgs e) { if (!_vm.CanEditHardware || sender is not Button b || b.Tag is not string p) return; if (!Confirm("移除磁盘挂载", "从虚拟机移除该磁盘挂载？", "仅移除虚拟机的挂载关系，磁盘文件不会删除：\n" + p, true)) return; await _vm.ExecuteOperationAsync(OperationId.RemoveVmDisk, new Dictionary<string, object?> { ["path"] = p }); }
+    async void ReclaimDisk_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedVm is null || sender is not Button b || b.Tag is not VmDiskInfo disk || !_vm.CanReclaimDiskSpace || !disk.IsReclaimEligible) return;
+        var warning = "将离线压缩下面这个动态扩展 VHDX 的宿主文件：\n\n" + disk.Path +
+            "\n\nHyper-V 会将其只读挂载、执行 Optimize-VHD 完整压缩，然后卸载。虚拟机必须保持关机，过程中可能耗时较长；请勿关闭应用、强制终止 Hyper-V 或中断磁盘。\n\n" +
+            "只回收虚拟磁盘内已释放或为零的空闲块，不会删除磁盘、格式化文件系统或改变最大容量。若 Debian 等来宾删除文件后未丢弃空闲块（例如未执行 sudo fstrim -av），文件可能不会明显缩小。建议先做好备份。";
+        if (new ConfirmDialog(this, "回收空间", "回收 " + Path.GetFileName(disk.Path) + " 的空间？", warning).ShowDialog() != true) return;
+        var result = await _vm.ExecuteOperationAsync(OperationId.ReclaimVmDiskSpace, new Dictionary<string, object?> { ["path"] = disk.Path }, "回收 " + Path.GetFileName(disk.Path) + " 的空间");
+        if (result is null) { Warn("空间回收未完成", "Hyper-V 没有确认回收成功。请查看主窗口任务中心的错误详情；如果压缩已经启动，宿主可能仍在处理磁盘，请先刷新核对，不要立即重复操作。"); return; }
+        var before = result.BeforeBytes ?? 0; var after = result.AfterBytes ?? 0; var freed = result.FreedBytes ?? 0;
+        var sizeLine = before > 0 && after > 0 ? MainViewModel.FormatBytes(before) + " → " + MainViewModel.FormatBytes(after) : "见任务中心记录";
+        var detail = freed > 0 ? "已释放 " + MainViewModel.FormatBytes(freed) + " 的宿主磁盘空间。\n\n宿主文件：" + sizeLine + "\n\n" + disk.Path : "Hyper-V 已完成压缩，但宿主文件大小没有减少。这通常表示 VHDX 内没有可进一步识别的未使用或零块。\n\n宿主文件：" + sizeLine + "\n\n如果刚刚在 Debian 内删除了大量文件，可以先执行 sudo fstrim -av；必要时在来宾内安全清零空闲空间后再试。";
+        Info("空间回收完成", detail + "\n\n虚拟机保持关机，动态磁盘的最大容量未改变，文件内容未被主动删除。");
+    }
+    async void ConvertDisk_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.SelectedVm is null || sender is not Button b || b.Tag is not VmDiskInfo disk || !_vm.CanReclaimDiskSpace || !disk.IsConvertEligible) return;
+        var wizard = new DiskConvertDialog(this, disk, _vm.IsDemo); if (wizard.ShowDialog() != true) return;
+        var target = wizard.TargetPath; var targetType = wizard.TargetType; var switchToNew = wizard.SwitchToConverted;
+        var title = "转换 " + Path.GetFileName(disk.Path) + " → " + Path.GetFileName(target);
+        var args = new Dictionary<string, object?> { ["path"] = disk.Path, ["destinationPath"] = target, ["vhdType"] = targetType, ["switchToConverted"] = switchToNew };
+        var result = await _vm.ExecuteOperationAsync(OperationId.ConvertVmDisk, args, title);
+        if (result is null) { Warn("磁盘转换未完成", "Hyper-V 没有确认转换成功。原磁盘是保留的；若操作已开始，宿主可能仍在处理或已依据恢复记录处理挂载。请先查看主窗口任务中心的错误详情并刷新实际磁盘状态，不要立即重复转换。"); return; }
+        if (result.OriginalRetained != true || string.IsNullOrWhiteSpace(result.NewDiskPath) || string.IsNullOrWhiteSpace(result.SourceDiskPath)) { Warn("转换结果缺少核对信息", result.Message + "\n\n后端没有返回完整的原盘保留与新文件信息。请刷新设置页并在资源管理器中核对两个文件后再使用虚拟机。"); return; }
+        var detail = result.Message + "\n\n原磁盘：" + result.SourceDiskPath + "\n新磁盘：" + result.NewDiskPath + "\n目标类型：" + result.TargetVhdType + " " + result.TargetVhdFormat + "\n虚拟容量：" + (result.VirtualSizeBytes is long vs ? MainViewModel.FormatBytes(vs) : "见任务中心") + "\n原文件实际大小：" + (result.SourceFileBytes is long sb ? MainViewModel.FormatBytes(sb) : "见任务中心") + "\n新文件实际大小：" + (result.DestinationFileBytes is long db ? MainViewModel.FormatBytes(db) : "见任务中心");
+        if (result.SwitchedToConverted == true) detail += "\n\n虚拟机现在使用新磁盘。请先启动并验证操作系统、应用和数据读写正常，再决定如何另行备份或处理原盘。";
+        else detail += "\n\n虚拟机仍挂载原磁盘，新文件已作为独立副本保留。";
+        Info(result.SwitchedToConverted == true ? "磁盘转换完成，已切换新盘" : "磁盘转换完成，新盘已保留", detail);
+    }
     async void MountIso_Click(object sender, RoutedEventArgs e) { if (!_vm.CanEditHardware) return; var p = PickFile("选择要挂载的 ISO 安装介质", "ISO 映像 (*.iso)|*.iso"); if (p is null) return; await _vm.ExecuteOperationAsync(OperationId.SetVmDvd, new Dictionary<string, object?> { ["path"] = p }); }
     async void EjectIso_Click(object sender, RoutedEventArgs e) { if (!_vm.CanEditHardware) return; await _vm.ExecuteOperationAsync(OperationId.SetVmDvd, new Dictionary<string, object?> { ["path"] = "" }, "弹出光驱介质"); }
     async void RemoveDvd_Click(object sender, RoutedEventArgs e) { if (!_vm.CanEditHardware || sender is not Button b || b.Tag is not VmDvdInfo d) return; if (!Confirm("移除虚拟光驱", "移除这个虚拟光驱设备？", "只移除虚拟光驱硬件配置，ISO 文件不会被删除。", true)) return; await _vm.ExecuteOperationAsync(OperationId.RemoveVmDvd, new Dictionary<string, object?> { ["controllerNumber"] = d.ControllerNumber, ["controllerLocation"] = d.ControllerLocation }); }

@@ -2,7 +2,8 @@
 param([ValidateSet("Release")][string]$Configuration = "Release", [string]$Runtime = "win-x64")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$version = "1.6.6"
+$version = "1.9.0"
+$expectedQemuSha256 = "d248c5850385c93e74eeb6d33b86052733d03f4c73c89513757998de0ca00f9a"
 $name = "HyperShellGui-$version-$Runtime"
 $artifacts = Join-Path $root "artifacts"
 $release = Join-Path $artifacts "release"
@@ -23,12 +24,17 @@ try {
     Copy-Item -Path (Join-Path $appStage "*") -Destination $bundle -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination (Join-Path $bundle "README.md") -Force
     Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination (Join-Path $bundle "LICENSE") -Force
+    Copy-Item -LiteralPath (Join-Path $root "THIRD-PARTY-NOTICES.md") -Destination (Join-Path $bundle "THIRD-PARTY-NOTICES.md") -Force
     Copy-Item -LiteralPath (Join-Path $root "guest") -Destination (Join-Path $bundle "guest") -Recurse -Force
     New-Item -ItemType Directory -Path (Join-Path $bundle "docs") -Force | Out-Null
     foreach ($doc in @("docs/development-plan.md", "docs/VALIDATION.md")) { $src = Join-Path $root $doc; if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $bundle "docs") -Force } }
     if (Test-Path -LiteralPath (Join-Path $root "docs/images")) { Copy-Item -LiteralPath (Join-Path $root "docs/images") -Destination (Join-Path $bundle "docs/images") -Recurse -Force }
-    $required = @("LICENSE", "HyperShellGui.exe", "HyperShell.Worker.exe", "HyperShell.Worker.dll", "HyperShell.Worker.runtimeconfig.json", "HyperShell.Contracts.dll", "HyperShell.Host.ps1", "coreclr.dll", "hostfxr.dll", "PresentationFramework.dll", "wpfgfx_cor3.dll", "System.Windows.Forms.dll", "System.Drawing.Common.dll")
+    $required = @("LICENSE", "HyperShellGui.exe", "HyperShell.Worker.exe", "HyperShell.Worker.dll", "HyperShell.Worker.runtimeconfig.json", "HyperShell.Contracts.dll", "HyperShell.Images.dll", "HyperShell.Host.ps1", "qemu/qemu-img.exe", "qemu/COPYING", "qemu/COPYING.LIB", "THIRD-PARTY-NOTICES.md", "coreclr.dll", "hostfxr.dll", "PresentationFramework.dll", "wpfgfx_cor3.dll", "System.Windows.Forms.dll", "System.Drawing.Common.dll")
     foreach ($file in $required) { if (-not (Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) { throw "Published bundle is missing $file" } }
+    $enginePath = Join-Path $bundle "qemu\qemu-img.exe"
+    $engineHash = (Get-FileHash -LiteralPath $enginePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($engineHash -ne $expectedQemuSha256) { throw ("Bundled qemu-img.exe SHA-256 mismatch: " + $engineHash) }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $bundle "qemu") -Filter *.dll -File).Count -ne 26) { throw "Bundled qemu runtime must contain exactly 26 non-system DLLs" }
     $hostPath = Join-Path $bundle "HyperShell.Host.ps1"
     $bytes = [IO.File]::ReadAllBytes($hostPath); if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) { throw "Host script must remain UTF-8 with BOM for Windows PowerShell 5.1" }
     $workerCfg = Get-Content -LiteralPath (Join-Path $bundle "HyperShell.Worker.runtimeconfig.json") -Raw -Encoding UTF8
@@ -82,6 +88,7 @@ try {
     Write-Host ("SHA-256: " + $hash)
     Write-Host ("Top-level folder in ZIP: " + $name + "/")
     Write-Host "Application icon: embedded (32x32 resource matches Assets/HyperShellGui.ico)"
+    Write-Host ("Bundled qemu-img SHA-256: " + $engineHash)
     Write-Host ("Files in bundle: " + $expectedFiles)
 } finally { Pop-Location }
 

@@ -27,7 +27,7 @@ foreach ($node in $commands) {
         if (-not $found) { $issues += ("line " + $element.Extent.StartLineNumber + ": " + $name + " has no parameter -" + $pname) }
     }
 }
-foreach ($required in @("Start-VM","Stop-VM","Restart-VM","Set-VMMemory","New-VHD","Set-VMDvdDrive","Set-VMFirmware","Restore-VMSnapshot","Export-VM","Import-VM","Remove-VM","Set-VMHost")) { if (-not $used.ContainsKey($required)) { $issues += ("Expected cmdlet was not audited: " + $required) } }
+foreach ($required in @("Start-VM","Stop-VM","Restart-VM","Set-VMMemory","New-VHD","Optimize-VHD","Convert-VHD","Add-VMHardDiskDrive","Remove-VMHardDiskDrive","Mount-VHD","Dismount-VHD","Set-VMDvdDrive","Set-VMFirmware","Restore-VMSnapshot","Export-VM","Import-VM","Remove-VM","Set-VMHost")) { if (-not $used.ContainsKey($required)) { $issues += ("Expected cmdlet was not audited: " + $required) } }
 if ($issues.Count -gt 0) { $issues | ForEach-Object { Write-Output ("FAIL " + $_) }; exit 1 }
 Write-Output ("PASS " + $checkedCommands + " Hyper-V cmdlet call sites; " + $checkedParameters + " named parameters resolve to real parameters or aliases")
 $adapter = [Microsoft.HyperV.PowerShell.VMNetworkAdapterBase]; if ($null -eq $adapter.GetProperty("IsManagementOs") -or $null -ne $adapter.GetProperty("ManagementOs")) { throw "Adapter ownership property contract changed" }

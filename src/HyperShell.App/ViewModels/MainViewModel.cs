@@ -23,7 +23,7 @@ public sealed class MainViewModel : BindableBase
     readonly IBackendClient _backend;
     bool _initialized, _connecting, _polling; int _selectionVersion, _pollCount; int _refreshingVms;
     VmItemViewModel? _selectedVm; VmDetail? _detail; SnapshotInfo? _selectedSnapshot; HostInfo? _host; VmUsbForwardingStatus? _usbStatus; string? _usbError; bool _usbLoading;
-    bool _isConnected, _isBusy; string _busyText = ""; string _connectionTitle = "尚未连接", _connectionDetail = "启动时已请求管理员权限，正在准备连接本机 Hyper-V 后端。"; string _lastRefresh = "—";
+    bool _isConnected, _isBusy, _conversionRecoveryReported; string _busyText = ""; string _connectionTitle = "尚未连接", _connectionDetail = "启动时已请求管理员权限，正在准备连接本机 Hyper-V 后端。"; string _lastRefresh = "—";
 
     public ObservableCollection<VmItemViewModel> Vms { get; } = new();
     public ObservableCollection<SnapshotInfo> Snapshots { get; } = new();
@@ -35,6 +35,7 @@ public sealed class MainViewModel : BindableBase
     public ObservableCollection<double?> NetHistory { get; } = new();
 
     public string ModeName => _backend.ModeName;
+    public bool IsDemo => _backend is DemoBackend;
     public bool IsConnected { get => _isConnected; private set { if (SetProperty(ref _isConnected, value)) { Raise(nameof(ConnectionBadge)); RaiseActionStates(); } } }
     public string ConnectionBadge => IsConnected ? "已连接" : "未连接";
     public string ConnectionTitle { get => _connectionTitle; private set => SetProperty(ref _connectionTitle, value); }
@@ -88,7 +89,7 @@ public sealed class MainViewModel : BindableBase
         try
         {
             await _backend.ConnectAsync(); IsConnected = true; ConnectionTitle = "已连接"; ConnectionDetail = _backend.ModeName + "；Hyper-V 是唯一事实来源。";
-            await RefreshAllAsync(true); AddActivity("SUCCESS", "已连接", _backend.ModeName);
+            await RefreshAllAsync(true); AddActivity("SUCCESS", "已连接", _backend.ModeName); await ReportConversionRecoveryAsync();
         }
         catch (WorkerStartException ex)
         {
@@ -140,6 +141,39 @@ public sealed class MainViewModel : BindableBase
         if (!resp.Success) { AddActivity("ERROR", "读取虚拟机文件位置失败", resp.ErrorCode + "：" + resp.ErrorMessage); return null; }
         var locations = resp.Data?.Deserialize<VmFileLocations>(JsonDefaults.Options); if (locations is null || locations.VmId != item.Id) { AddActivity("ERROR", "读取虚拟机文件位置失败", "后端没有返回与所选虚拟机一致的位置。"); return null; }
         return locations;
+    }
+
+    public async Task<ImageConverterStatus?> GetImageConverterStatusAsync()
+    {
+        if (!IsConnected) return null; var resp = await Send(OperationId.GetImageConverterStatus, null, null); if (!resp.Success) { AddActivity("WARN", "读取映像转换引擎状态失败", resp.ErrorCode + "：" + resp.ErrorMessage); return null; }
+        try { return resp.Data?.Deserialize<ImageConverterStatus>(JsonDefaults.Options); } catch (JsonException) { return null; }
+    }
+
+    public async Task<(ImageFileInfo? Info, string? Error)> InspectImageAsync(string path)
+    {
+        if (!IsConnected) return (null, "尚未连接后台助手。"); if (string.IsNullOrWhiteSpace(path)) return (null, "请选择要检测的磁盘映像。");
+        var typed = new Dictionary<string, JsonElement> { ["sourcePath"] = JsonSerializer.SerializeToElement(path, JsonDefaults.Options) }; var resp = await Send(OperationId.InspectImageFile, null, typed);
+        if (!resp.Success) return (null, (resp.ErrorCode ?? "IMAGE_INSPECTION_FAILED") + "：" + (resp.ErrorMessage ?? "无法检测该映像。"));
+        try { var info = resp.Data?.Deserialize<ImageFileInfo>(JsonDefaults.Options); return info is null ? (null, "后台没有返回有效的映像检测结果。") : (info, null); } catch (JsonException) { return (null, "无法解析映像检测结果。"); }
+    }
+
+    public async Task<(ImageConversionResult? Result, string? Error)> ConvertImageAsync(string sourcePath, string destinationPath, string targetFormat, bool verify)
+    {
+        if (!IsConnected) return (null, "尚未连接后台助手。"); if (IsBusy) return (null, "后台正在执行其他操作，请等待结束或只取消界面等待后再试。");
+        var typed = new Dictionary<string, JsonElement> { ["sourcePath"] = JsonSerializer.SerializeToElement(sourcePath, JsonDefaults.Options), ["destinationPath"] = JsonSerializer.SerializeToElement(destinationPath, JsonDefaults.Options), ["targetFormat"] = JsonSerializer.SerializeToElement(targetFormat, JsonDefaults.Options), ["verify"] = JsonSerializer.SerializeToElement(verify, JsonDefaults.Options) };
+        var title = "转换磁盘映像 " + System.IO.Path.GetFileName(sourcePath); var preview = PreviewBuilder.Build(OperationId.ConvertImageFile, null, typed); IsBusy = true; BusyText = "正在转换独立磁盘映像：" + System.IO.Path.GetFileName(sourcePath) + "（请勿中断引擎）"; RaiseActionStates();
+        try
+        {
+            var req = new RequestEnvelope { RequestId = Guid.NewGuid().ToString("N"), Operation = OperationId.ConvertImageFile, VmId = null, Arguments = typed }; var resp = await _backend.SendAsync(req);
+            if (resp.Success)
+            {
+                ImageConversionResult? result = null; try { result = resp.Data?.Deserialize<ImageConversionResult>(JsonDefaults.Options); } catch (JsonException) { } if (result is null) { AddActivity("ERROR", title + " 失败", "后台报告成功，但没有返回可核对的转换结果。", preview); return (null, "后台没有返回可核对的转换结果。请先检查目标文件，不要立即重复转换。"); }
+                AddActivity("SUCCESS", title, result.Message, preview); return (result, null);
+            }
+            var level = resp.OutcomeUnknown ? "WARN" : "ERROR"; var message = (resp.ErrorCode ?? "IMAGE_CONVERSION_FAILED") + "：" + (resp.ErrorMessage ?? "未知错误"); AddActivity(level, title + " 失败", message, preview, resp.TechnicalDetails); if (resp.ErrorCode == "NOT_CONNECTED") { IsConnected = false; ConnectionTitle = "助手连接已断开"; ConnectionDetail = "点击“重试连接”重新请求管理员授权。"; } return (null, message);
+        }
+        catch (Exception ex) { AddActivity("ERROR", title + " 失败", ex.GetType().Name + "：" + ex.Message, preview); return (null, ex.GetType().Name + "：" + ex.Message); }
+        finally { IsBusy = false; BusyText = ""; _pollCount = 0; RaiseActionStates(); }
     }
 
     public async Task RefreshUsbAsync()
@@ -219,6 +253,16 @@ public sealed class MainViewModel : BindableBase
         finally { IsBusy = false; BusyText = ""; _pollCount = 0; RaiseActionStates(); }
     }
 
+    async Task ReportConversionRecoveryAsync()
+    {
+        if (_conversionRecoveryReported) return; _conversionRecoveryReported = true;
+        var resp = await Send(OperationId.GetDiskConversionRecovery, null, null); if (!resp.Success) { AddActivity("WARN", "无法读取磁盘转换恢复状态", resp.ErrorCode + "：" + resp.ErrorMessage); return; }
+        var status = resp.Data?.Deserialize<DiskConversionRecoveryResult>(JsonDefaults.Options); if (status is null || string.IsNullOrWhiteSpace(status.Message) || status.Status == "none") return;
+        var level = status.Status == "recovered" ? "WARN" : status.Status is "pending" or "error" ? "ERROR" : "INFO";
+        var title = status.Status == "recovered" ? "已从原盘恢复中断的磁盘转换" : status.Status == "cleared" ? "已清理磁盘转换恢复记录" : status.Status == "pending" ? "磁盘转换恢复等待处理" : "磁盘转换恢复需要检查";
+        AddActivity(level, title, status.Message);
+    }
+
     async Task<ResponseEnvelope> Send(OperationId op, string? vmId, Dictionary<string, JsonElement>? args)
     {
         try { return await _backend.SendAsync(new RequestEnvelope { RequestId = Guid.NewGuid().ToString("N"), Operation = op, VmId = vmId, Arguments = args }); }
@@ -248,6 +292,7 @@ public sealed class MainViewModel : BindableBase
     public bool CanUseNativeClipboard => ReadyVm && State == VmPowerState.Running;
     public bool CanEditIdentity => ReadyVm;
     public bool CanEditHardware => ReadyVm && State == VmPowerState.Off;
+    public bool CanReclaimDiskSpace => CanEditHardware && SelectedDetail is not null && Snapshots.Count == 0;
     public bool CanExportClone => ReadyVm && State == VmPowerState.Off;
     public bool CanDeleteVm => ReadyVm && State == VmPowerState.Off;
     public bool CanCreateCheckpoint => ReadyVm && State is VmPowerState.Off or VmPowerState.Running or VmPowerState.Paused or VmPowerState.PausedCritical;
@@ -257,7 +302,7 @@ public sealed class MainViewModel : BindableBase
     public string ActionHint => SelectedVm is null ? "从左侧选择一台虚拟机；右键单击可从菜单快速操作或打开设置。" : State == VmPowerState.Running ? "运行中：右键可快速关机、暂停或打开控制台；USB 转发与备注在独立设置页面中管理。" : State == VmPowerState.Paused || State == VmPowerState.PausedCritical ? "已暂停：可继续或断电；右键菜单提供同样的快捷操作。" : State == VmPowerState.Off ? "已关机：右键打开设置可编辑硬件、网络、启动顺序与 USB 转发，也可启动、克隆或删除。" : State is VmPowerState.Saved or VmPowerState.SavedCritical ? "已保存：可恢复保存的会话或丢弃保存状态；右键菜单提供同样的快捷操作。" : "Hyper-V 正在进行过渡操作，请等待状态稳定。";
 
     void RaiseOverview() => RaiseAll(nameof(ActionHint), nameof(HardwareHint));
-    public void RaiseActionStates() { foreach (var device in UsbDevices) device.InteractionAvailable = IsConnected && !IsBusy; RaiseAll(nameof(CanUseGlobalActions), nameof(CanStart), nameof(CanShutdown), nameof(CanTurnOff), nameof(CanPause), nameof(CanResume), nameof(CanReset), nameof(CanSave), nameof(CanDiscardSaved), nameof(CanConsole), nameof(CanOpenSettings), nameof(CanRevealVmFiles), nameof(CanMoveVm), nameof(CanUseNativeClipboard), nameof(CanEditIdentity), nameof(CanEditHardware), nameof(CanExportClone), nameof(CanDeleteVm), nameof(CanCreateCheckpoint), nameof(CanRestoreCheckpoint), nameof(CanDeleteCheckpoint), nameof(HardwareHint), nameof(ActionHint), nameof(CanRefreshUsb), nameof(CanToggleUsb)); }
+    public void RaiseActionStates() { foreach (var device in UsbDevices) device.InteractionAvailable = IsConnected && !IsBusy; RaiseAll(nameof(CanUseGlobalActions), nameof(CanStart), nameof(CanShutdown), nameof(CanTurnOff), nameof(CanPause), nameof(CanResume), nameof(CanReset), nameof(CanSave), nameof(CanDiscardSaved), nameof(CanConsole), nameof(CanOpenSettings), nameof(CanRevealVmFiles), nameof(CanMoveVm), nameof(CanUseNativeClipboard), nameof(CanEditIdentity), nameof(CanEditHardware), nameof(CanReclaimDiskSpace), nameof(CanExportClone), nameof(CanDeleteVm), nameof(CanCreateCheckpoint), nameof(CanRestoreCheckpoint), nameof(CanDeleteCheckpoint), nameof(HardwareHint), nameof(ActionHint), nameof(CanRefreshUsb), nameof(CanToggleUsb)); }
 
     public static string FormatBytes(long bytes) { if (bytes >= 1L << 30) return $"{bytes / (double)(1L << 30):F2} GB"; if (bytes >= 1L << 20) return $"{bytes / (double)(1L << 20):F1} MB"; if (bytes >= 1L << 10) return $"{bytes / 1024.0:F1} KB"; return $"{bytes} B"; }
 }

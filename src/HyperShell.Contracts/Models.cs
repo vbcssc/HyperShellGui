@@ -139,6 +139,24 @@ public sealed class VmDiskInfo
     public int ControllerNumber { get; set; }
 
     public int ControllerLocation { get; set; }
+
+    public string VhdFormat { get; set; } = "";
+    public long? VirtualSizeBytes { get; set; }
+
+    public string VhdType { get; set; } = "";
+
+    public long? FileSizeBytes { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsConvertEligible => (string.Equals(VhdFormat, "VHDX", StringComparison.OrdinalIgnoreCase) || string.Equals(VhdFormat, "VHD", StringComparison.OrdinalIgnoreCase)) && (string.Equals(VhdType, "Dynamic", StringComparison.OrdinalIgnoreCase) || string.Equals(VhdType, "Fixed", StringComparison.OrdinalIgnoreCase));
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsReclaimEligible => string.Equals(VhdFormat, "VHDX", StringComparison.OrdinalIgnoreCase) && string.Equals(VhdType, "Dynamic", StringComparison.OrdinalIgnoreCase);
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string VhdTypeText => string.Equals(VhdFormat, "VHDX", StringComparison.OrdinalIgnoreCase) || string.Equals(VhdFormat, "VHD", StringComparison.OrdinalIgnoreCase)
+        ? (string.Equals(VhdType, "Dynamic", StringComparison.OrdinalIgnoreCase) ? "动态扩展" : string.Equals(VhdType, "Fixed", StringComparison.OrdinalIgnoreCase) ? "固定大小" : string.Equals(VhdType, "Differencing", StringComparison.OrdinalIgnoreCase) ? "差异磁盘" : "未知类型") + " " + VhdFormat.ToUpperInvariant()
+        : "";
 }
 
 /// <summary>

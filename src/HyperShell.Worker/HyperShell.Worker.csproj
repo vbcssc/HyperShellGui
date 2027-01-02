@@ -5,7 +5,15 @@
     <AssemblyName>HyperShell.Worker</AssemblyName>
     <RootNamespace>HyperShell.Worker</RootNamespace>
   </PropertyGroup>
-  <ItemGroup><ProjectReference Include="..\HyperShell.Contracts\HyperShell.Contracts.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="..\HyperShell.Contracts\HyperShell.Contracts.csproj" /><ProjectReference Include="..\HyperShell.Images\HyperShell.Images.csproj" /></ItemGroup>
   <ItemGroup><None Include="..\HyperShell.PowerShellHost\HyperShell.Host.ps1" Link="HyperShell.Host.ps1" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
+  <ItemGroup>
+    <Content Include="vendor\qemu-win64\qemu-img.exe" Link="qemu\qemu-img.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="vendor\qemu-win64\*.dll" Link="qemu\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="vendor\qemu-win64\COPYING" Link="qemu\COPYING" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="vendor\qemu-win64\COPYING.LIB" Link="qemu\COPYING.LIB" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="vendor\qemu-win64\README.rst" Link="qemu\README.rst" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="vendor\qemu-win64\VERSION" Link="qemu\VERSION" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
 

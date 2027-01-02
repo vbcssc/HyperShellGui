@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using HyperShell.Contracts;
+using HyperShell.Images;
 
 namespace HyperShell.Worker;
 
@@ -28,7 +29,7 @@ internal static class Program
         if (pipeName.Length is < 16 or > 120 || token.Length < 32) return 3;
         Process parent;
         try { parent = Process.GetProcessById(pid); if (parent.HasExited) return 4; } catch { return 4; }
-        HostEngine? engine = null;
+        HostEngine? engine = null; QemuImageEngine? imageEngine = null;
         try
         {
             using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
@@ -44,7 +45,7 @@ internal static class Program
             Log("handshake accepted; starting PowerShell host");
             engine = new HostEngine();
             await engine.StartAsync(CancellationToken.None);
-            Log("PowerShell host ready");
+            Log("PowerShell host ready"); imageEngine = new QemuImageEngine(Path.Combine(AppContext.BaseDirectory, "qemu", "qemu-img.exe"), ExpectedQemuImgSha256);
             await PipeFraming.WriteMessageAsync(server, JsonSerializer.Serialize(new { type = "ready", protocol = JsonDefaults.ProtocolVersion }, JsonDefaults.Options));
             var engineRef = engine;
             _ = Task.Run(async () => { try { await parent.WaitForExitAsync(); } catch { } engineRef.Dispose(); Environment.Exit(0); });
@@ -59,7 +60,7 @@ internal static class Program
                     request = JsonSerializer.Deserialize<RequestEnvelope>(raw, JsonDefaults.Options);
                     if (request is null) throw new JsonException("empty request");
                     if (!RequestValidator.TryValidate(request, out var validationError)) { response = Error(request.RequestId, "VALIDATION_FAILED", validationError); }
-                    else response = await DispatchAsync(engine, request);
+                    else response = await DispatchAsync(engine, imageEngine!, request);
                 }
                 catch (JsonException ex) { response = Error(request?.RequestId ?? "", "VALIDATION_FAILED", "请求格式无效：" + ex.Message); }
                 catch (Exception ex) { Log("worker request failure " + ex.GetType().Name + ": " + ex.Message); response = Error(request?.RequestId ?? "", "WORKER_ERROR", "助手内部错误：" + ex.Message); }
@@ -74,11 +75,37 @@ internal static class Program
     static async Task SendControl(Stream s, object message) { try { await PipeFraming.WriteMessageAsync(s, JsonSerializer.Serialize(message, JsonDefaults.Options)); } catch { } }
     static ResponseEnvelope Error(string id, string code, string message, bool unknown = false, string? details = null) => new() { RequestId = id, Success = false, ErrorCode = code, ErrorMessage = message, OutcomeUnknown = unknown, TechnicalDetails = details };
 
-    static async Task<ResponseEnvelope> DispatchAsync(HostEngine engine, RequestEnvelope request)
+    const string ExpectedQemuImgSha256 = "d248c5850385c93e74eeb6d33b86052733d03f4c73c89513757998de0ca00f9a";
+
+    static ResponseEnvelope ImageError(string id, ImageEngineException ex) => Error(id, ex.Code, ex.Message);
+
+    static async Task<ResponseEnvelope> DispatchImageAsync(QemuImageEngine engine, RequestEnvelope request)
     {
+        try
+        {
+            object data;
+            switch (request.Operation)
+            {
+                case OperationId.GetImageConverterStatus: data = await engine.GetStatusAsync(); break;
+                case OperationId.InspectImageFile: data = await engine.InspectAsync(ArgReader.String(request.Arguments, "sourcePath") ?? ""); break;
+                case OperationId.ConvertImageFile:
+                    data = await engine.ConvertAsync(ArgReader.String(request.Arguments, "sourcePath") ?? "", ArgReader.String(request.Arguments, "destinationPath") ?? "", ArgReader.String(request.Arguments, "targetFormat") ?? "", ArgReader.Bool(request.Arguments, "verify") ?? true); break;
+                default: return Error(request.RequestId, "VALIDATION_FAILED", "未知映像操作");
+            }
+            return new ResponseEnvelope { RequestId = request.RequestId, Success = true, Data = JsonSerializer.SerializeToElement(data, JsonDefaults.Options) };
+        }
+        catch (ImageEngineException ex) { Log("image operation " + request.Operation + " failed " + ex.Code + ": " + ex.Message); return ImageError(request.RequestId, ex); }
+        catch (OperationCanceledException) { return Error(request.RequestId, "IMAGE_CANCELLED", "映像操作已取消；不完整的目标不会作为成功结果。"); }
+        catch (Exception ex) { Log("image operation failure " + ex.GetType().Name + ": " + ex.Message); return Error(request.RequestId, "IMAGE_ENGINE_ERROR", "映像转换助手内部错误：" + ex.Message); }
+    }
+
+    static async Task<ResponseEnvelope> DispatchAsync(HostEngine engine, QemuImageEngine imageEngine, RequestEnvelope request)
+    {
+        if (request.Operation is OperationId.GetImageConverterStatus or OperationId.InspectImageFile or OperationId.ConvertImageFile) return await DispatchImageAsync(imageEngine, request);
         var hostRequest = JsonSerializer.Serialize(new { id = request.RequestId, op = request.Operation.ToString(), vmId = request.VmId, args = request.Arguments }, JsonDefaults.Options);
         HostReply? reply;
-        try { reply = await engine.CallAsync(hostRequest, TimeSpan.FromMinutes(30)); }
+        var timeout = request.Operation is OperationId.ReclaimVmDiskSpace or OperationId.ConvertVmDisk ? TimeSpan.FromHours(6) : TimeSpan.FromMinutes(30);
+        try { reply = await engine.CallAsync(hostRequest, timeout); }
         catch (OperationCanceledException) { return Error(request.RequestId, "TIMEOUT_UNCONFIRMED", "PowerShell 宿主长时间未返回，操作可能已由 Hyper-V 接受。请稍后刷新真实状态，不要盲目重复写操作。", true); }
         catch (Exception ex) { return Error(request.RequestId, "BACKEND_UNAVAILABLE", "Hyper-V PowerShell 宿主不可用：" + ex.Message); }
         if (reply is null) return Error(request.RequestId, "BACKEND_UNAVAILABLE", "PowerShell 宿主意外关闭，无法确认操作结果。", RequestValidator.TryValidate(request, out _));

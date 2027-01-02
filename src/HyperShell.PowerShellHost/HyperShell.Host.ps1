@@ -105,7 +105,14 @@ function Invoke-ReadOperation([string]$op, [string]$vmId, $a) {
             $vm = Get-TargetVm $vmId; $sum = Convert-VmSummary $vm
             $mem = Get-VMMemory -VM $vm -ErrorAction Stop
             $adapters = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | ForEach-Object { @{ id = [string]$_.Name; name = [string]$_.Name; switchName = [string]$_.SwitchName; macAddress = [string]$_.MacAddress; connected = (-not [string]::IsNullOrEmpty([string]$_.SwitchName)); isLegacy = [bool]$_.IsLegacy } })
-            $disks = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | ForEach-Object { @{ path = [string]$_.Path; controllerType = [string]$_.ControllerType; controllerNumber = [int]$_.ControllerNumber; controllerLocation = [int]$_.ControllerLocation } })
+            $disks = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | ForEach-Object {
+                $diskPath = [string]$_.Path; $vhdFormat = ''; $vhdType = ''; $virtualSize = $null; $fileSize = $null
+                if (-not [string]::IsNullOrWhiteSpace($diskPath)) {
+                    try { $diskInfo = Get-VHD -Path $diskPath -ErrorAction Stop; if ($null -ne $diskInfo) { $vhdFormat = [string]$diskInfo.VhdFormat; $vhdType = [string]$diskInfo.VhdType; if ($null -ne $diskInfo.Size) { $virtualSize = [long]$diskInfo.Size } } } catch { }
+                    try { if (Test-Path -LiteralPath $diskPath -PathType Leaf) { $fileSize = [long](Get-Item -LiteralPath $diskPath -Force -ErrorAction Stop).Length } } catch { }
+                }
+                @{ path = $diskPath; controllerType = [string]$_.ControllerType; controllerNumber = [int]$_.ControllerNumber; controllerLocation = [int]$_.ControllerLocation; vhdFormat = $vhdFormat; vhdType = $vhdType; virtualSizeBytes = $virtualSize; fileSizeBytes = $fileSize }
+            })
             $dvds = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop | ForEach-Object { @{ controllerType = [string]$_.ControllerType; controllerNumber = [int]$_.ControllerNumber; controllerLocation = [int]$_.ControllerLocation; path = $(if ([string]::IsNullOrEmpty([string]$_.Path)) { $null } else { [string]$_.Path }) } })
             $ints = @(Get-VMIntegrationService -VM $vm -ErrorAction Stop | ForEach-Object { $svcStatus = [string]$_.PrimaryOperationalStatus; $hbSvc = Test-HeartbeatService $_; @{ name = $(if ($hbSvc) { 'Heartbeat' } else { [string]$_.Name }); enabled = [bool]$_.Enabled; running = (([bool]$_.Enabled) -and (-not [string]::IsNullOrWhiteSpace($svcStatus)) -and ($svcStatus -notin @('Disabled','NoContact','LostCommunication','CommunicationTimedOut','CommunicationFailed'))); healthy = ($svcStatus -eq 'Ok') } })
             $boot = @(); try { if ([int]$vm.Generation -eq 2) { $fw = Get-VMFirmware -VM $vm -ErrorAction Stop; $bootEntries = @($fw.BootOrder); for ($bi = 0; $bi -lt $bootEntries.Count; $bi++) { $boot += (Get-BootLabel $bootEntries[$bi] $bi) } } else { $bios = Get-VMBios -VM $vm -ErrorAction Stop; $boot = @($bios.StartupOrder | ForEach-Object { [string]$_ }) } } catch { $boot = @() }
@@ -126,6 +133,7 @@ function Invoke-ReadOperation([string]$op, [string]$vmId, $a) {
         'GetMetrics' { return Invoke-Metrics }
         'GetVmUsbForwarding' { $vm = Get-TargetVm $vmId; return Get-UsbForwardingStatus $vm }
         'GetVmFileLocations' { $vm = Get-TargetVm $vmId; return Get-VmFileLocations $vm }
+        'GetDiskConversionRecovery' { if ($null -eq $script:ConversionRecoveryStatus) { return @{ status = 'none'; message = '' } }; return $script:ConversionRecoveryStatus }
         default { FailOp 'VALIDATION_FAILED' ('未知只读操作：' + $op) }
     }
 }
@@ -244,6 +252,214 @@ function Invoke-MoveVmStorage($vm, $a) {
     $afterDisks = @(); foreach ($ad in @(Get-VMHardDiskDrive -VM $afterVm -ErrorAction Stop)) { $diskPath = [IO.Path]::GetFullPath([string]$ad.Path); if (-not $diskPath.StartsWith($final + '\', [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $diskPath -PathType Leaf)) { FailOp 'MOVE_UNCONFIRMED' ('Move-VMStorage 已返回，但硬盘未全部位于新位置或文件缺失：' + $diskPath + '。请核对新旧目录。') }; $afterDisks += $diskPath }
     return @{ message = ('虚拟机文件已由 Hyper-V 移动到 ' + $final + '。配置和虚拟硬盘已使用新路径，原位置不再由该虚拟机使用；未移动 ISO/检查点，也未手动删除任何源文件。'); vmId = [guid]$vm.Id; movedTo = $final; movedDisks = [string[]]$afterDisks }
 }
+function Assert-CompactDiskUnreferenced([string]$targetPath, [guid]$ownerId, [string]$purpose = '回收') {
+    $targetFull = [IO.Path]::GetFullPath($targetPath)
+    try {
+        $others = @(Get-VM -ErrorAction Stop | Where-Object { [guid]$_.Id -ne $ownerId })
+        foreach ($other in $others) {
+            $paths = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($d in @(Get-VMHardDiskDrive -VM $other -ErrorAction Stop)) { if ($null -ne $d.Path -and -not [string]::IsNullOrWhiteSpace([string]$d.Path)) { $paths.Add([string]$d.Path) } }
+            foreach ($snap in @(Get-VMSnapshot -VM $other -ErrorAction Stop)) { foreach ($sd in @($snap.HardDrives)) { if ($null -ne $sd -and $null -ne $sd.Path -and -not [string]::IsNullOrWhiteSpace([string]$sd.Path)) { $paths.Add([string]$sd.Path) } } }
+            foreach ($raw in $paths) {
+                $current = [IO.Path]::GetFullPath($raw); $depth = 0; $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                while (-not [string]::IsNullOrWhiteSpace($current)) {
+                    if (-not $seen.Add($current)) { FailOp 'RESOURCE_BUSY' ('其他虚拟机的虚拟硬盘父链存在循环，无法确认目标盘未被依赖：' + $current) }
+                    if ([string]::Equals($current, $targetFull, [StringComparison]::OrdinalIgnoreCase)) { FailOp 'RESOURCE_BUSY' ('磁盘仍被其他虚拟机或其检查点直接或作为父盘引用，拒绝' + $purpose + '：' + $targetFull + '；引用方：' + [string]$other.Name) }
+                    if (-not (Test-Path -LiteralPath $current -PathType Leaf)) { FailOp 'RESOURCE_BUSY' ('其他虚拟机的虚拟硬盘或其父盘不存在，无法确认目标盘未被依赖：' + $current) }
+                    $info = Get-VHD -Path $current -ErrorAction Stop; if ($null -eq $info) { FailOp 'RESOURCE_BUSY' ('Hyper-V 没有返回其他虚拟机的虚拟硬盘信息，无法确认目标盘未被依赖：' + $current) }
+                    $depth++; if ($depth -gt 64) { FailOp 'RESOURCE_BUSY' ('其他虚拟机的虚拟硬盘父链超过 64 层，无法确认目标盘未被依赖：' + $raw) }
+                    $parent = [string]$info.ParentPath; if ([string]::IsNullOrWhiteSpace($parent)) { break }; $current = [IO.Path]::GetFullPath($parent)
+                }
+            }
+        }
+    } catch {
+        $reason = [string]$_.Exception.Message; if ($reason.StartsWith('RESOURCE_BUSY|')) { throw }; FailOp 'RESOURCE_BUSY' ('无法可靠检查其他虚拟机及其检查点的磁盘依赖，未执行' + $purpose + '：' + $reason)
+    }
+}
+function Invoke-ReclaimVmDiskSpace($vm, $a) {
+    Assert-Off $vm
+    $requested = [string](GetArg $a 'path'); if ([string]::IsNullOrWhiteSpace($requested)) { FailOp 'VALIDATION_FAILED' '缺少要回收空间的动态 VHDX 路径。' }
+    try { $full = [IO.Path]::GetFullPath($requested) } catch { FailOp 'PATH_INVALID' ('无法解析虚拟磁盘路径：' + $_.Exception.Message) }
+    if ([IO.Path]::GetExtension($full) -ine '.vhdx') { FailOp 'VALIDATION_FAILED' '回收空间仅支持动态扩展 VHDX（.vhdx）。' }
+    $drives = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); $attached = @($drives | Where-Object { $null -ne $_.Path -and -not [string]::IsNullOrWhiteSpace([string]$_.Path) -and [string]::Equals([IO.Path]::GetFullPath([string]$_.Path), $full, [StringComparison]::OrdinalIgnoreCase) })
+    if ($attached.Count -eq 0) { FailOp 'VM_NOT_FOUND' '该路径不是当前虚拟机挂载的磁盘，未执行空间回收。请刷新设置页后重试。' }
+    if ($attached.Count -gt 1) { FailOp 'RESOURCE_BUSY' '该磁盘在虚拟机中有多个挂载项，配置异常，未执行空间回收。' }
+    if (@(Get-VMSnapshot -VM $vm -ErrorAction Stop).Count -gt 0) { FailOp 'INVALID_STATE' '回收空间要求虚拟机没有检查点。请先在主界面合并或删除检查点，再关机重试。' }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { FailOp 'PATH_INVALID' ('虚拟硬盘文件不存在或不可访问：' + $full) }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop; if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { FailOp 'VALIDATION_FAILED' ('不支持回收位于符号链接、联接点或其他重解析点的虚拟硬盘：' + $full) }
+    try { $info = Get-VHD -Path $full -ErrorAction Stop } catch { FailOp 'PATH_INVALID' ('无法读取虚拟硬盘格式与类型，未执行空间回收：' + $_.Exception.Message) }
+    if ($null -eq $info) { FailOp 'PATH_INVALID' 'Hyper-V 没有返回虚拟硬盘信息，未执行空间回收。' }
+    $vhdFormat = [string]$info.VhdFormat; $vhdType = [string]$info.VhdType
+    if ($vhdFormat -ine 'VHDX') { FailOp 'VALIDATION_FAILED' ('回收空间仅支持 VHDX 格式；当前格式：' + $vhdFormat) }
+    if ($vhdType -ine 'Dynamic') {
+        if ($vhdType -ieq 'Fixed') { FailOp 'VALIDATION_FAILED' '固定大小 VHDX 已占用完整容量，没有可按需回收的宿主文件空间。回收空间仅适用于动态扩展 VHDX。' }
+        FailOp 'VALIDATION_FAILED' ('仅支持独立的动态扩展 VHDX；当前磁盘类型：' + $vhdType + '。差异盘或带父盘的磁盘请先处理检查点。')
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$info.ParentPath)) { FailOp 'VALIDATION_FAILED' '该动态 VHDX 仍关联父盘，未执行空间回收。' }
+    Assert-CompactDiskUnreferenced $full ([guid]$vm.Id)
+    $before = [long]$item.Length; $mounted = $false; $failure = $null
+    try {
+        try { Mount-VHD -Path $full -ReadOnly -ErrorAction Stop | Out-Null; $mounted = $true } catch { $failure = @{ code = 'COMPACT_MOUNT_FAILED'; message = ('无法以只读方式挂载动态 VHDX，未执行压缩：' + $_.Exception.Message) } }
+        if ($null -eq $failure) { try { Optimize-VHD -Path $full -Mode Full -ErrorAction Stop | Out-Null } catch { $failure = @{ code = 'COMPACT_FAILED'; message = ('Hyper-V 未能完成空间回收，虚拟磁盘仍保持原来的最大容量。没有删除或格式化任何磁盘：' + $_.Exception.Message) } } }
+    } finally {
+        if ($mounted) {
+            try { Dismount-VHD -Path $full -ErrorAction Stop | Out-Null } catch { $reason = $_.Exception.Message; if ($null -eq $failure) { $failure = @{ code = 'COMPACT_UNMOUNT_FAILED'; message = ('Optimize-VHD 已返回，但只读挂载未能卸载，无法确认最终状态。请先在 Hyper-V 或磁盘管理中检查该 VHDX 是否仍处于挂载状态：' + $reason) } } else { $failure.message = $failure.message + '；另外，只读挂载卸载失败：' + $reason + '。请检查该 VHDX 是否仍挂载。' } }
+        }
+    }
+    if ($null -ne $failure) { FailOp ([string]$failure.code) ([string]$failure.message) }
+    try { $afterItem = Get-Item -LiteralPath $full -Force -ErrorAction Stop; $after = [long]$afterItem.Length } catch { FailOp 'COMPACT_UNCONFIRMED' ('Optimize-VHD 已返回并已请求卸载，但无法重新读取宿主文件大小，请刷新页面核对：' + $_.Exception.Message) }
+    $freed = [long]($before - $after); if ($freed -lt 0) { $freed = 0L }
+    if ($freed -gt 0) { $summary = ('宿主文件由 ' + [string]$before + ' 字节缩小到 ' + [string]$after + ' 字节，释放 ' + [string]$freed + ' 字节。') } else { $summary = ('Hyper-V 已完成压缩，但宿主文件大小没有减少（' + [string]$after + ' 字节）。空闲块可能尚未由来宾系统丢弃或清零，文件仍可正常使用。') }
+    return @{ message = ('已对“' + [string]$vm.Name + '”完成动态 VHDX 的离线空间回收。' + $summary + '虚拟机保持关机，磁盘最大容量未改变。'); vmId = [guid]$vm.Id; diskPath = $full; beforeBytes = $before; afterBytes = $after; freedBytes = $freed }
+}
+function Get-ConversionJournalPath {
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:ConversionJournalOverride)) { return [string]$script:ConversionJournalOverride }
+    if ([string]::IsNullOrWhiteSpace($env:ProgramData)) { FailOp 'PATH_INVALID' '无法确定 ProgramData，不能安全写入磁盘转换恢复记录。' }
+    return (Join-Path $env:ProgramData 'HyperShellGui\pending-disk-conversion.json')
+}
+function Read-ConversionJournal([string]$path) {
+    $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8); if ([string]::IsNullOrWhiteSpace($raw)) { throw '恢复记录为空' }
+    $j = $raw | ConvertFrom-Json; if ($null -eq $j -or [int]$j.version -ne 1) { throw '恢复记录版本不支持' }
+    $vid = [guid]::Empty; if (-not [guid]::TryParse([string]$j.vmId, [ref]$vid) -or $vid -eq [guid]::Empty) { throw '恢复记录缺少有效的虚拟机 GUID' }
+    $src = [string]$j.sourcePath; $dst = [string]$j.destinationPath; if ([string]::IsNullOrWhiteSpace($src) -or [string]::IsNullOrWhiteSpace($dst)) { throw '恢复记录缺少源或目标路径' }
+    $ct = [string]$j.controllerType; if ($ct -notin @('IDE','SCSI')) { throw '恢复记录缺少有效的控制器类型' }
+    $null = [int]$j.controllerNumber; $null = [int]$j.controllerLocation
+    return $j
+}
+function Write-ConversionJournal([string]$path, $journal) {
+    $dir = [IO.Path]::GetDirectoryName($path); [void][IO.Directory]::CreateDirectory($dir)
+    $temp = $path + '.tmp-' + [guid]::NewGuid().ToString('N'); $encoding = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [IO.File]::WriteAllText($temp, ($journal | ConvertTo-Json -Depth 8), $encoding)
+        if ([IO.File]::Exists($path)) { $backup = $path + '.bak-' + [guid]::NewGuid().ToString('N'); [IO.File]::Replace($temp, $path, $backup); if ([IO.File]::Exists($backup)) { [IO.File]::Delete($backup) } } else { [IO.File]::Move($temp, $path) }
+    } catch { try { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } } catch { }; throw }
+}
+function Remove-ConversionJournal([string]$path) { try { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }; return (-not [IO.File]::Exists($path)) } catch { return $false } }
+function Complete-ConversionJournal([string]$path, $journal) {
+    $journal.stage = 'completed'
+    try { Write-ConversionJournal $path $journal } catch { }
+    return (Remove-ConversionJournal $path)
+}
+function Get-VmBootSignatures($vm) {
+    $out = @()
+    if ([int]$vm.Generation -eq 2) {
+        $fw = Get-VMFirmware -VM $vm -ErrorAction Stop; if ($null -eq $fw) { throw 'Hyper-V 未返回固件信息' }
+        foreach ($entry in @($fw.BootOrder)) { $detail = ([string]$entry.FirmwarePath).Trim(); if ([string]::IsNullOrWhiteSpace($detail) -and $null -ne $entry.Device) { $detail = ([string]$entry.Device.Name).Trim() }; $out += ([string]$entry.BootType + '|' + ([string]$entry.Description).Trim() + '|' + $detail) }
+    } else {
+        $bios = Get-VMBios -VM $vm -ErrorAction Stop; if ($null -eq $bios) { throw 'Hyper-V 未返回 BIOS 信息' }; $out = @($bios.StartupOrder | ForEach-Object { [string]$_ })
+    }
+    return @($out)
+}
+function Restore-VmBootOrder($vm, [string[]]$expected = @()) {
+    $wanted = @($expected | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }); if ($wanted.Count -eq 0) { return $true }
+    if ([int]$vm.Generation -eq 2) {
+        $fw = Get-VMFirmware -VM $vm -ErrorAction Stop; $current = @($fw.BootOrder); if ($current.Count -ne $wanted.Count) { return $false }
+        $ordered = New-Object 'System.Collections.Generic.List[object]'; $used = New-Object 'System.Collections.Generic.HashSet[int]'
+        foreach ($want in $wanted) { $found = -1; for ($i = 0; $i -lt $current.Count; $i++) { if ($used.Contains($i)) { continue }; $e = $current[$i]; $detail = ([string]$e.FirmwarePath).Trim(); if ([string]::IsNullOrWhiteSpace($detail) -and $null -ne $e.Device) { $detail = ([string]$e.Device.Name).Trim() }; $sig = ([string]$e.BootType + '|' + ([string]$e.Description).Trim() + '|' + $detail); if ([string]::Equals($sig, $want, [StringComparison]::OrdinalIgnoreCase)) { $found = $i; break } }; if ($found -lt 0) { return $false }; [void]$used.Add($found); $ordered.Add($current[$found]) }
+        $before = @(); foreach ($e in $current) { $detail = ([string]$e.FirmwarePath).Trim(); if ([string]::IsNullOrWhiteSpace($detail) -and $null -ne $e.Device) { $detail = ([string]$e.Device.Name).Trim() }; $before += ([string]$e.BootType + '|' + ([string]$e.Description).Trim() + '|' + $detail) }
+        if (($before -join '||') -ne ($wanted -join '||')) { Set-VMFirmware -VMFirmware $fw -BootOrder $ordered.ToArray() -ErrorAction Stop }
+        $actual = @(Get-VmBootSignatures $vm); return (($actual -join '||') -eq ($wanted -join '||'))
+    }
+    $bios = Get-VMBios -VM $vm -ErrorAction Stop; $actual = @($bios.StartupOrder | ForEach-Object { [string]$_ }); if (($actual -join '||') -eq ($wanted -join '||')) { return $true }
+    $sameItems = ($actual.Count -eq $wanted.Count -and @($wanted | Where-Object { $_ -notin $actual }).Count -eq 0); if (-not $sameItems) { return $false }
+    Set-VMBios -VM $vm -StartupOrder $wanted -ErrorAction Stop; $check = @((Get-VMBios -VM $vm -ErrorAction Stop).StartupOrder | ForEach-Object { [string]$_ }); return (($check -join '||') -eq ($wanted -join '||'))
+}
+function Add-ConversionDiskAttachment($vm, [string]$path, [string]$controllerType, [int]$controllerNumber, [int]$controllerLocation) {
+    $full = [IO.Path]::GetFullPath($path); $drives = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop)
+    $occupied = @($drives | Where-Object { [string]$_.ControllerType -ieq $controllerType -and [int]$_.ControllerNumber -eq $controllerNumber -and [int]$_.ControllerLocation -eq $controllerLocation }); if ($occupied.Count -gt 0) { throw ('控制器位置 ' + $controllerType + ' ' + [string]$controllerNumber + ':' + [string]$controllerLocation + ' 已被占用') }
+    Add-VMHardDiskDrive -VM $vm -Path $full -ControllerType $controllerType -ControllerNumber $controllerNumber -ControllerLocation $controllerLocation -ErrorAction Stop | Out-Null
+    $after = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); $match = @($after | Where-Object { $null -ne $_.Path -and [string]::Equals([IO.Path]::GetFullPath([string]$_.Path), $full, [StringComparison]::OrdinalIgnoreCase) -and [string]$_.ControllerType -ieq $controllerType -and [int]$_.ControllerNumber -eq $controllerNumber -and [int]$_.ControllerLocation -eq $controllerLocation }); if ($match.Count -ne 1) { throw '挂载命令已返回，但未能确认磁盘位于原控制器位置' }
+}
+function Restore-ConversionSourceDisk($journal) {
+    try {
+        $vid = [guid]$journal.vmId; $vm = @(Get-VM -Id $vid -ErrorAction Stop) | Select-Object -First 1; if ($null -eq $vm) { return @{ ok = $false; reason = '找不到原虚拟机' } }
+        if ((State-String $vm) -ne 'Off') { return @{ ok = $false; reason = ('虚拟机状态为 ' + [string]$vm.State + '，自动恢复要求关机') } }
+        $source = [IO.Path]::GetFullPath([string]$journal.sourcePath); $dest = [IO.Path]::GetFullPath([string]$journal.destinationPath); $ct = [string]$journal.controllerType; $cn = [int]$journal.controllerNumber; $cl = [int]$journal.controllerLocation
+        $drives = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); $created = @($drives | Where-Object { $null -ne $_.Path -and [string]::Equals([IO.Path]::GetFullPath([string]$_.Path), $dest, [StringComparison]::OrdinalIgnoreCase) })
+        foreach ($d in $created) { Remove-VMHardDiskDrive -VMHardDiskDrive $d -Confirm:$false -ErrorAction Stop }
+        $drives = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); $original = @($drives | Where-Object { $null -ne $_.Path -and [string]::Equals([IO.Path]::GetFullPath([string]$_.Path), $source, [StringComparison]::OrdinalIgnoreCase) })
+        if ($original.Count -eq 0) { Add-ConversionDiskAttachment $vm $source $ct $cn $cl } elseif ($original.Count -gt 1) { return @{ ok = $false; reason = '原磁盘在虚拟机配置中出现多个挂载项' } }
+        $vm = @(Get-VM -Id $vid -ErrorAction Stop) | Select-Object -First 1; if ($null -eq $vm) { return @{ ok = $false; reason = '恢复后找不到原虚拟机' } }
+        if (-not (Restore-VmBootOrder $vm @($journal.bootSignatures))) { return @{ ok = $false; reason = '原磁盘已挂载，但启动顺序无法恢复为转换前的记录' } }
+        return @{ ok = $true; reason = '' }
+    } catch { return @{ ok = $false; reason = $_.Exception.Message } }
+}
+function Invoke-PendingConversionRecovery {
+    $script:ConversionRecoveryStatus = @{ status = 'none'; message = '' }
+    $path = ''; try { $path = Get-ConversionJournalPath } catch { $script:ConversionRecoveryStatus = @{ status = 'error'; message = $_.Exception.Message }; return }
+    if (-not [IO.File]::Exists($path)) { return }
+    $j = $null; try { $j = Read-ConversionJournal $path } catch { $script:ConversionRecoveryStatus = @{ status = 'error'; message = ('磁盘转换恢复记录不可读，未自动更改任何磁盘挂载：' + $_.Exception.Message); journalPath = $path }; return }
+    $dest = [IO.Path]::GetFullPath([string]$j.destinationPath); $destExists = [bool](Test-Path -LiteralPath $dest -PathType Leaf); $base = @{ vmId = [guid]$j.vmId; vmName = [string]$j.vmName; sourcePath = [IO.Path]::GetFullPath([string]$j.sourcePath); destinationPath = $dest; destinationExists = $destExists }
+    if ([string]$j.stage -eq 'completed') { if (Remove-ConversionJournal $path) { $base.status = 'cleared'; $base.message = '上一次磁盘转换在结束前已确认完成；已清理遗留的恢复记录，没有更改虚拟机挂载。' } else { $base.status = 'error'; $base.message = ('转换已完成，但遗留恢复记录无法删除：' + $path) }; $script:ConversionRecoveryStatus = $base; return }
+    $result = Restore-ConversionSourceDisk $j
+    if ([bool]$result.ok) {
+        if (Remove-ConversionJournal $path) { $base.status = 'recovered'; $base.message = ('检测到上次磁盘转换未正常结束。已将原磁盘重新挂回记录中的控制器位置，并恢复了启动顺序；转换可能产生的目标文件' + $(if ($destExists) { '仍保留在 ' + $dest } else { '不存在' }) + '。请启动验证原虚拟机后再决定如何处理目标文件。') } else { $base.status = 'error'; $base.message = ('原磁盘已恢复挂载，但恢复记录无法删除，请保留该记录：' + $path) }
+    } else { $base.status = $(if ([string]$result.reason -like '*要求关机*') { 'pending' } else { 'error' }); $base.message = ('检测到未完成或中断的磁盘转换，自动恢复原磁盘失败：' + [string]$result.reason + '。恢复记录和磁盘文件均未删除；请关机后核对虚拟机磁盘，或咨询恢复记录中的原路径与控制器位置。') }
+    $script:ConversionRecoveryStatus = $base
+}
+function Invoke-ConvertVmDisk($vm, $a) {
+    Assert-Off $vm
+    $journalPath = Get-ConversionJournalPath
+    if ([IO.File]::Exists($journalPath)) { FailOp 'RESOURCE_BUSY' '检测到尚未处理的磁盘转换恢复记录。请先重新启动应用以自动核对恢复，或检查故障磁盘后再操作；本次未更改任何内容。' }
+    $requested = [string](GetArg $a 'path'); $requestedDest = [string](GetArg $a 'destinationPath'); $targetType = [string](GetArg $a 'vhdType'); $switch = [bool](GetArg $a 'switchToConverted')
+    if ($targetType -notin @('Dynamic','Fixed')) { FailOp 'VALIDATION_FAILED' '目标类型必须是 Dynamic 或 Fixed。' }
+    try { $full = [IO.Path]::GetFullPath($requested); $dest = [IO.Path]::GetFullPath($requestedDest) } catch { FailOp 'PATH_INVALID' ('无法解析源或目标磁盘路径：' + $_.Exception.Message) }
+    $sourceExt = [IO.Path]::GetExtension($full).ToLowerInvariant(); $destExt = [IO.Path]::GetExtension($dest).ToLowerInvariant(); if ($sourceExt -notin @('.vhd','.vhdx') -or $destExt -notin @('.vhd','.vhdx')) { FailOp 'VALIDATION_FAILED' '源磁盘和目标磁盘必须是 .vhd 或 .vhdx 文件。' }
+    if ([string]::Equals($full, $dest, [StringComparison]::OrdinalIgnoreCase)) { FailOp 'VALIDATION_FAILED' '目标磁盘不能与源磁盘是同一个文件。转换只会写入新的目标文件。' }
+    $drives = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); $attached = @($drives | Where-Object { $null -ne $_.Path -and -not [string]::IsNullOrWhiteSpace([string]$_.Path) -and [string]::Equals([IO.Path]::GetFullPath([string]$_.Path), $full, [StringComparison]::OrdinalIgnoreCase) })
+    if ($attached.Count -eq 0) { FailOp 'VM_NOT_FOUND' '该路径不是当前虚拟机挂载的磁盘。请刷新设置页后重试。' }; if ($attached.Count -gt 1) { FailOp 'RESOURCE_BUSY' '该磁盘在虚拟机中有多个挂载项，配置异常，未执行转换。' }
+    $drive = $attached[0]; $ct = [string]$drive.ControllerType; if ($ct -notin @('IDE','SCSI')) { FailOp 'VALIDATION_FAILED' ('无法识别磁盘的控制器类型：' + $ct) }; $cn = [int]$drive.ControllerNumber; $cl = [int]$drive.ControllerLocation
+    if (@(Get-VMSnapshot -VM $vm -ErrorAction Stop).Count -gt 0) { FailOp 'INVALID_STATE' '转换磁盘要求虚拟机没有检查点。请先合并或删除检查点，再关机重试。' }
+    if ([IO.Directory]::Exists($dest) -or (Test-Path -LiteralPath $dest)) { FailOp 'RESOURCE_BUSY' ('目标路径已存在，不会覆盖：' + $dest) }
+    $parent = [IO.Path]::GetDirectoryName($dest); if (-not (Test-Path -LiteralPath $parent -PathType Container)) { FailOp 'PATH_INVALID' ('目标磁盘所在目录不存在：' + $parent) }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { FailOp 'PATH_INVALID' ('虚拟硬盘文件不存在或不可访问：' + $full) }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop; if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { FailOp 'VALIDATION_FAILED' '不支持转换位于符号链接、联接点或其他重解析点的虚拟硬盘。' }
+    try { $info = Get-VHD -Path $full -ErrorAction Stop } catch { FailOp 'PATH_INVALID' ('无法读取源虚拟硬盘的格式与类型：' + $_.Exception.Message) }; if ($null -eq $info) { FailOp 'PATH_INVALID' 'Hyper-V 没有返回源虚拟硬盘信息。' }
+    $format = [string]$info.VhdFormat; $type = [string]$info.VhdType; $expectedSourceFormat = $(if ($sourceExt -eq '.vhdx') { 'VHDX' } else { 'VHD' }); $targetFormat = $(if ($destExt -eq '.vhdx') { 'VHDX' } else { 'VHD' })
+    if ($format -notin @('VHD','VHDX') -or $format -ine $expectedSourceFormat) { FailOp 'VALIDATION_FAILED' ('源文件扩展名与实际格式不一致或格式无法识别：扩展名 ' + $sourceExt + '，Hyper-V 报告 ' + $format) }
+    if ($type -notin @('Fixed','Dynamic')) { FailOp 'VALIDATION_FAILED' ('仅支持独立的固定大小或动态扩展虚拟硬盘；当前类型：' + $type + '。差异盘请先处理检查点或父盘依赖。') }; if (-not [string]::IsNullOrWhiteSpace([string]$info.ParentPath)) { FailOp 'VALIDATION_FAILED' '源磁盘仍关联父盘，不能作为独立磁盘转换。' }
+    if ($targetFormat -ieq $format -and $targetType -ieq $type) { FailOp 'VALIDATION_FAILED' ('目标格式和类型与源磁盘相同（' + $type + ' ' + $format + '），无需转换。') }
+    $sourceSize = [long]$info.Size; if ($sourceSize -le 0) { FailOp 'PATH_INVALID' 'Hyper-V 没有返回源磁盘的有效虚拟容量，未执行转换。' }; if ($targetFormat -eq 'VHD' -and $sourceSize -gt [long]2040GB) { FailOp 'VALIDATION_FAILED' '旧式 VHD 的容量上限为 2040 GB，源磁盘容量超出该限制；请改用 VHDX。' }
+    Assert-CompactDiskUnreferenced $full ([guid]$vm.Id) '转换'
+    $before = [long]$item.Length; $required = $(if ($targetType -eq 'Fixed') { $sourceSize } else { $before }) + 64MB
+    try { $volume = New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($dest)); $available = [long]$volume.AvailableFreeSpace } catch { FailOp 'PATH_INVALID' ('无法读取目标卷的可用空间，未执行转换：' + $_.Exception.Message) }
+    if ($available -lt $required) { FailOp 'INSUFFICIENT_SPACE' ('目标卷可用空间不足。' + $(if ($targetType -eq 'Fixed') { '固定大小目标' } else { '动态扩展目标（按源盘当前宿主大小加 64 MiB 预留估算）' }) + '至少需要 ' + [string]$required + ' 字节，可用 ' + [string]$available + ' 字节；未执行转换。') }
+    try { $bootSignatures = @(Get-VmBootSignatures $vm) } catch { FailOp 'BACKEND_ERROR' ('无法读取启动顺序以保存恢复信息，未执行转换：' + $_.Exception.Message) }
+    $journal = [pscustomobject]@{ version = 1; vmId = [string]$vm.Id; vmName = [string]$vm.Name; sourcePath = $full; destinationPath = $dest; targetVhdType = $targetType; targetVhdFormat = $targetFormat; switchToConverted = $switch; controllerType = $ct; controllerNumber = $cn; controllerLocation = $cl; bootSignatures = @($bootSignatures); startedAt = [DateTimeOffset]::UtcNow.ToString('o'); stage = 'prepared' }
+    try { Write-ConversionJournal $journalPath $journal } catch { FailOp 'CONVERSION_JOURNAL_FAILED' ('无法写入磁盘转换恢复记录，未更改虚拟机：' + $_.Exception.Message) }
+    try { Remove-VMHardDiskDrive -VMHardDiskDrive $drive -Confirm:$false -ErrorAction Stop } catch { $detachReason = $_.Exception.Message; [void](Remove-ConversionJournal $journalPath); FailOp 'CONVERSION_DETACH_FAILED' ('无法从虚拟机解除源磁盘挂载，没有开始转换：' + $detachReason) }
+    $remaining = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | Where-Object { $null -ne $_.Path -and [string]::Equals([IO.Path]::GetFullPath([string]$_.Path), $full, [StringComparison]::OrdinalIgnoreCase) }); if ($remaining.Count -gt 0) { $back = Restore-ConversionSourceDisk $journal; [void](Remove-ConversionJournal $journalPath); FailOp 'CONVERSION_DETACH_UNCONFIRMED' ('解除挂载后仍检测到源磁盘，转换未开始。' + $(if ($back.ok) { '已核对原磁盘仍在位。' } else { '恢复核对失败：' + [string]$back.reason })) }
+    try { $journal.stage = 'sourceDetached'; Write-ConversionJournal $journalPath $journal } catch { $markReason = $_.Exception.Message; $back = Restore-ConversionSourceDisk $journal; if ($back.ok) { [void](Remove-ConversionJournal $journalPath); FailOp 'CONVERSION_FAILED' ('在转换开始前更新恢复记录失败，已重新挂回原磁盘且未生成目标文件：' + $markReason) }; FailOp 'CONVERSION_RECOVERY_REQUIRED' ('已解除原磁盘挂载，但更新恢复记录失败且自动挂回失败；未开始转换。原盘：' + $full + '；控制器：' + $ct + ' ' + [string]$cn + ':' + [string]$cl + '；原因：' + $markReason + '；挂回失败：' + [string]$back.reason) }
+    $convertFailure = $null
+    try { Convert-VHD -Path $full -DestinationPath $dest -VHDType $targetType -ErrorAction Stop | Out-Null } catch { $convertFailure = $_.Exception.Message }
+    if ($null -ne $convertFailure) {
+        $back = Restore-ConversionSourceDisk $journal; $leftover = [bool](Test-Path -LiteralPath $dest -PathType Leaf)
+        if ($back.ok) { [void](Remove-ConversionJournal $journalPath); FailOp 'CONVERSION_FAILED' ('Convert-VHD 未能完成转换，已重新挂回原磁盘，虚拟机配置已恢复。原因：' + $convertFailure + $(if ($leftover) { '；目标位置留有本次未完成的产物（未删除，不应直接挂载）：' + $dest } else { '；没有保留可用的新磁盘。' })) }
+        FailOp 'CONVERSION_FAILED_RECOVERY_REQUIRED' ('Convert-VHD 未能完成转换，且自动挂回原磁盘失败。请勿删除原盘；原盘：' + $full + '；目标：' + $dest + '；控制器位置：' + $ct + ' ' + [string]$cn + ':' + [string]$cl + '；转换错误：' + $convertFailure + '；挂回失败：' + [string]$back.reason + '。恢复记录已保留。')
+    }
+    $after = 0L; $verifyFailure = $null
+    try { if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw '目标文件不存在' }; $newItem = Get-Item -LiteralPath $dest -Force -ErrorAction Stop; if (($newItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '目标被识别为重解析点' }; $after = [long]$newItem.Length; $newInfo = Get-VHD -Path $dest -ErrorAction Stop; if ($null -eq $newInfo) { throw 'Hyper-V 没有返回新磁盘信息' }; if ([string]$newInfo.VhdFormat -ine $targetFormat) { throw ('格式不符，期望 ' + $targetFormat + '，实际 ' + [string]$newInfo.VhdFormat) }; if ([string]$newInfo.VhdType -ine $targetType) { throw ('类型不符，期望 ' + $targetType + '，实际 ' + [string]$newInfo.VhdType) }; if (-not [string]::IsNullOrWhiteSpace([string]$newInfo.ParentPath)) { throw '新磁盘意外关联了父盘' }; if ([long]$newInfo.Size -ne $sourceSize) { throw ('虚拟容量不符，期望 ' + [string]$sourceSize + '，实际 ' + [string]$newInfo.Size) } } catch { $verifyFailure = $_.Exception.Message }
+    if ($null -ne $verifyFailure) { $back = Restore-ConversionSourceDisk $journal; if ($back.ok) { [void](Remove-ConversionJournal $journalPath); FailOp 'CONVERSION_VERIFY_FAILED' ('转换命令已返回，但新磁盘校验失败，未切换到新盘；已恢复原磁盘挂载。新文件保留在 ' + $dest + '，请勿直接使用。原因：' + $verifyFailure) }; FailOp 'CONVERSION_RECOVERY_REQUIRED' ('新磁盘校验失败且自动恢复原磁盘失败。原盘：' + $full + '；新文件：' + $dest + '；控制器位置：' + $ct + ' ' + [string]$cn + ':' + [string]$cl + '；校验错误：' + $verifyFailure + '；挂回失败：' + [string]$back.reason + '。恢复记录已保留。') }
+    try { $journal.stage = 'converted'; Write-ConversionJournal $journalPath $journal } catch { }
+    $switched = $false
+    if ($switch) {
+        $attachFailure = $null; $bootFailure = $null
+        try { Add-ConversionDiskAttachment $vm $dest $ct $cn $cl } catch { $attachFailure = $_.Exception.Message }
+        if ($null -eq $attachFailure) { try { $vmAfter = @(Get-VM -Id ([guid]$vm.Id) -ErrorAction Stop) | Select-Object -First 1; if ($null -eq $vmAfter) { throw '挂载后找不到虚拟机' }; if (-not (Restore-VmBootOrder $vmAfter @($bootSignatures))) { throw '启动项或顺序与转换前不一致，无法恢复' } } catch { $bootFailure = $_.Exception.Message } }
+        if ($null -ne $attachFailure -or $null -ne $bootFailure) {
+            $why = $(if ($null -ne $attachFailure) { '新磁盘挂载失败：' + $attachFailure } else { '新磁盘已挂载，但启动顺序核对失败：' + $bootFailure }); $back = Restore-ConversionSourceDisk $journal
+            if ($back.ok) { [void](Remove-ConversionJournal $journalPath); FailOp 'CONVERSION_ATTACH_FAILED' ($why + '。已恢复虚拟机使用原磁盘及其启动顺序；新磁盘文件保留在 ' + $dest + '，未删除，可检查后手动处理。') }
+            FailOp 'CONVERSION_RECOVERY_REQUIRED' ($why + '；自动恢复原磁盘也失败：' + [string]$back.reason + '。原盘：' + $full + '；新文件：' + $dest + '；控制器位置：' + $ct + ' ' + [string]$cn + ':' + [string]$cl + '。恢复记录已保留。')
+        }
+        $switched = $true
+    } else {
+        $back = Restore-ConversionSourceDisk $journal
+        if (-not $back.ok) { FailOp 'CONVERSION_RECOVERY_REQUIRED' ('新磁盘已转换成功并保留，但把原磁盘重新挂回虚拟机失败：' + [string]$back.reason + '。原盘：' + $full + '；新文件：' + $dest + '；控制器位置：' + $ct + ' ' + [string]$cn + ':' + [string]$cl + '。恢复记录已保留。') }
+    }
+    if (-not (Complete-ConversionJournal $journalPath $journal)) { FailOp 'CONVERSION_COMPLETED_MARKER_STUCK' ('磁盘转换与新磁盘校验已经完成，' + $(if ($switched) { '虚拟机当前已使用新磁盘' } else { '虚拟机已重新使用原磁盘' }) + '；但恢复记录无法最终清理：' + $journalPath + '。请勿重复转换，先检查该记录和 ' + $dest + '。') }
+    if ($switched) { $summary = '已将“' + [string]$vm.Name + '”的磁盘切换为转换后的新文件，并核对原控制器位置与启动顺序。原磁盘完整保留；建议先启动验证，再决定是否另行备份或处理原盘。' } else { $summary = '已生成转换后的新磁盘并完成校验，原磁盘已重新挂回虚拟机并恢复启动顺序，仍由虚拟机使用。' }
+    return @{ message = ($summary + '原文件：' + $full + '；新文件：' + $dest + '。'); vmId = [guid]$vm.Id; sourceDiskPath = $full; newDiskPath = $dest; targetVhdType = $targetType; targetVhdFormat = $targetFormat; sourceFileBytes = $before; destinationFileBytes = $after; virtualSizeBytes = $sourceSize; switchedToConverted = $switched; originalRetained = $true }
+}
 function Invoke-WriteOperation([string]$op, [string]$vmId, $a) {
     if ($op -eq 'CreateVm') { return Invoke-CreateVm $a }
     if ($op -eq 'ImportVm') { return Invoke-ImportVm $a }
@@ -292,6 +508,8 @@ function Invoke-WriteOperation([string]$op, [string]$vmId, $a) {
         'RemoveVmDisk' {
             Assert-Off $vm; $p = [IO.Path]::GetFullPath([string](GetArg $a 'path')); $drive = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | Where-Object { [IO.Path]::GetFullPath([string]$_.Path) -ieq $p }); if ($drive.Count -eq 0) { FailOp 'VM_NOT_FOUND' '找不到该磁盘挂载' }; $drive | Remove-VMHardDiskDrive -Confirm:$false -ErrorAction Stop; return @{ message = '已移除挂载，磁盘文件仍保留在原位置' }
         }
+        'ReclaimVmDiskSpace' { return Invoke-ReclaimVmDiskSpace $vm $a }
+        'ConvertVmDisk' { return Invoke-ConvertVmDisk $vm $a }
         'SetVmDvd' {
             Assert-Off $vm; $p = [string](GetArg $a 'path'); if (-not [string]::IsNullOrEmpty($p) -and -not (Test-Path -LiteralPath $p -PathType Leaf)) { FailOp 'PATH_INVALID' 'ISO 文件不存在' }; $dvd = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop | Select-Object -First 1); if ($dvd.Count -eq 0) { if ([string]::IsNullOrEmpty($p)) { Add-VMDvdDrive -VM $vm -ErrorAction Stop | Out-Null } else { Add-VMDvdDrive -VM $vm -Path $p -ErrorAction Stop | Out-Null }; return @{ message = '已添加虚拟光驱' } }; if ([string]::IsNullOrEmpty($p)) { Set-VMDvdDrive -VMDvdDrive $dvd[0] -Path $null -ErrorAction Stop } else { Set-VMDvdDrive -VMDvdDrive $dvd[0] -Path $p -ErrorAction Stop }; return @{ message = '光驱介质已更新' }
         }
@@ -617,12 +835,13 @@ function Invoke-UsbWriteOperation([string]$op, [string]$vmId, $a) {
 }
 
 function Invoke-Request($req) {
-    $op = [string]$req.op; $vmId = [string]$req.vmId; $a = $req.args; $readOps = @('ListVms','GetVmDetail','GetHostInfo','GetMetrics','ListSnapshots','ListSwitches','GetVmUsbForwarding','GetVmFileLocations')
+    $op = [string]$req.op; $vmId = [string]$req.vmId; $a = $req.args; $readOps = @('ListVms','GetVmDetail','GetHostInfo','GetMetrics','ListSnapshots','ListSwitches','GetVmUsbForwarding','GetVmFileLocations','GetDiskConversionRecovery')
     if ($readOps -contains $op) { return Invoke-ReadOperation $op $vmId $a }
     return Invoke-WriteOperation $op $vmId $a
 }
 
 try { Import-Module Hyper-V -ErrorAction Stop } catch { Write-Frame @{ ready = $false; errorCode = 'MODULE_UNAVAILABLE'; errorMessage = ('无法导入 Hyper-V 模块：' + $_.Exception.Message) }; exit 1 }
+Invoke-PendingConversionRecovery
 Write-Frame @{ ready = $true; protocol = '1.0' }
 $isAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 while ($true) {
